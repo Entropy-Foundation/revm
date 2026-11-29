@@ -60,52 +60,52 @@ impl BlockMetadata {
     /// Id of the EVM chain the transaction was built for. [`Transaction::chain_id`] reports it as
     /// `Some`.
     #[inline]
-    pub fn evm_chain_id(&self) -> ChainId {
+    pub const fn evm_chain_id(&self) -> ChainId {
         self.chain_id
     }
 
     /// Address the transaction calls. [`Transaction::kind`] reports it as [`TxKind::Call`], and
     /// [`Transaction::to`] as `Some`.
     #[inline]
-    pub fn target(&self) -> Address {
+    pub const fn target(&self) -> Address {
         self.to
     }
 
     /// Sender of the transaction, [`VM_SIGNER`] for a transaction built by [`BlockMetadataBuilder`].
     #[inline]
-    pub fn sender(&self) -> Address {
+    pub const fn sender(&self) -> Address {
         self.sender
     }
 
     /// Height of the block the transaction was built for. [`Transaction::nonce`] reports the same
     /// value.
     #[inline]
-    pub fn height(&self) -> u64 {
+    pub const fn height(&self) -> u64 {
         self.height
     }
 
     /// Hash of the block the transaction was built for.
     #[inline]
-    pub fn block_hash(&self) -> B256 {
+    pub const fn block_hash(&self) -> B256 {
         self.block_hash
     }
 
     /// Creation timestamp of the block the transaction was built for, in seconds.
     #[inline]
-    pub fn timestamp(&self) -> U256 {
+    pub const fn timestamp(&self) -> U256 {
         self.timestamp
     }
 
     /// Gas limit of the block, the value the `GASLIMIT` opcode returns while the block executes.
     #[inline]
-    pub fn block_gas_limit(&self) -> u64 {
+    pub const fn block_gas_limit(&self) -> u64 {
         self.block_gas_limit
     }
 
     /// Base fee per gas of the block, the value the `BASEFEE` opcode returns while the block
     /// executes.
     #[inline]
-    pub fn base_fee_per_gas(&self) -> u64 {
+    pub const fn base_fee_per_gas(&self) -> u64 {
         self.base_fee_per_gas
     }
 }
@@ -274,12 +274,12 @@ impl BlockMetadataBuilder {
         self
     }
 
-    pub fn block_gas_limit(mut self, block_gas_limit: u64) -> Self {
+    pub const fn block_gas_limit(mut self, block_gas_limit: u64) -> Self {
         self.block_gas_limit = Some(block_gas_limit);
         self
     }
 
-    pub fn base_fee_per_gas(mut self, base_fee_per_gas: u64) -> Self {
+    pub const fn base_fee_per_gas(mut self, base_fee_per_gas: u64) -> Self {
         self.base_fee_per_gas = Some(base_fee_per_gas);
         self
     }

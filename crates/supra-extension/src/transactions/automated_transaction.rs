@@ -170,25 +170,25 @@ pub struct AutomatedTransaction {
 impl AutomatedTransaction {
     /// Height of the block the transaction was built for.
     #[inline]
-    pub fn block_height(&self) -> u64 {
+    pub const fn block_height(&self) -> u64 {
         self.block_height
     }
 
     /// Owner of the automation task, the sender of the transaction.
     #[inline]
-    pub fn sender(&self) -> Address {
+    pub const fn sender(&self) -> Address {
         self.sender
     }
 
     /// Type of the automation task the transaction was built from.
     #[inline]
-    pub fn txn_type(&self) -> AutomatedTransactionType {
+    pub const fn txn_type(&self) -> AutomatedTransactionType {
         self.txn_type
     }
 
     /// Predicate controlling the execution of the transaction's call.
     #[inline]
-    pub fn predicate(&self) -> &AutomationTaskPredicate {
+    pub const fn predicate(&self) -> &AutomationTaskPredicate {
         &self.predicate
     }
 }

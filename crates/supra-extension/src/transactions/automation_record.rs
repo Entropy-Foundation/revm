@@ -55,26 +55,26 @@ impl AutomationRegistryRecord {
     /// Id of the EVM chain the transaction was built for. [`Transaction::chain_id`] reports it as
     /// `Some`.
     #[inline]
-    pub fn evm_chain_id(&self) -> ChainId {
+    pub const fn evm_chain_id(&self) -> ChainId {
         self.chain_id
     }
 
     /// Address the transaction calls. [`Transaction::kind`] reports it as [`TxKind::Call`], and
     /// [`Transaction::to`] as `Some`.
     #[inline]
-    pub fn target(&self) -> Address {
+    pub const fn target(&self) -> Address {
         self.to
     }
 
     /// Sender of the transaction, [`VM_SIGNER`] for a record built by [`AutomationRecordBuilder`].
     #[inline]
-    pub fn sender(&self) -> Address {
+    pub const fn sender(&self) -> Address {
         self.sender
     }
 
     /// Height of the block the record was built for.
     #[inline]
-    pub fn block_height(&self) -> u64 {
+    pub const fn block_height(&self) -> u64 {
         self.block_height
     }
 
