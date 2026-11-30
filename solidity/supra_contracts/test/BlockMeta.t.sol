@@ -48,6 +48,12 @@ contract BlockMetaTest is Test {
     }
 
     uint64 constant DEFAULT_GAS = 50_000;
+    /// @dev maxRegistrableGasLimit() with no entries at the 1_000_000 cap setUp sets: floor(1_000_000 * 3969 / 4096)
+    ///      less PROLOGUE_GAS_RESERVE and the entry's ENTRY_GAS_RESERVE.
+    uint64 constant FIRST_ENTRY_LIMIT = 940_494;
+    /// @dev The smallest cap whose budget covers one DEFAULT_GAS entry: floor(81_012 * 3969 / 4096) == 78_500 ==
+    ///      PROLOGUE_GAS_RESERVE + ENTRY_GAS_RESERVE + DEFAULT_GAS.
+    uint64 constant ONE_ENTRY_CAP = 81_012;
 
     /// @dev Helper function to register a selector with a default gas limit.
     /// @param _targetContract The target contract address.
@@ -131,18 +137,40 @@ contract BlockMetaTest is Test {
         register(counterAddress, bytes4(keccak256("foo()")), 200_001);
     }
 
-    /// @dev Test to ensure 'register' accepts a total exactly at the 63/64 forwarding-rule
-    /// bound of 'blockPrologueGasCap' (1_000_000 set in setUp -> bound is exactly 984_375).
-    function testRegisterAtExact63_64BoundarySucceeds() public {
-        register(counterAddress, selector, 984_375);
-        assertEq(blockMeta.totalGasAllocated(), 984_375);
+    /// @dev Test to ensure 'register' accepts a gas limit that fills the budget of 'blockPrologueGasCap' exactly, and
+    /// that 'maxRegistrableGasLimit' reports it beforehand and zero afterwards.
+    function testRegisterAtTheBudgetSucceeds() public {
+        assertEq(blockMeta.maxRegistrableGasLimit(), FIRST_ENTRY_LIMIT);
+        register(counterAddress, selector, FIRST_ENTRY_LIMIT);
+        assertEq(blockMeta.totalGasAllocated(), FIRST_ENTRY_LIMIT);
+        assertEq(blockMeta.maxRegistrableGasLimit(), 0);
     }
 
-    /// @dev Test to ensure 'register' reverts one gas unit above the 63/64 forwarding-rule
-    /// bound, even though it is still within the raw 'blockPrologueGasCap' of 1_000_000.
-    function testRegisterOneGasAbove63_64BoundaryReverts() public {
+    /// @dev Test to ensure 'register' reverts one gas unit above the budget, even though it is still within
+    /// 63/64 of 'blockPrologueGasCap'.
+    function testRegisterOneGasAboveTheBudgetReverts() public {
         vm.expectRevert(IBlockMeta.GasCapExceeded.selector);
-        register(counterAddress, selector, 984_376);
+        register(counterAddress, selector, FIRST_ENTRY_LIMIT + 1);
+    }
+
+    /// @dev Test to ensure every entry reserves ENTRY_GAS_RESERVE in addition to its gas limit: once a first entry is
+    /// registered, the largest second entry is smaller by the first's gas limit and the second's reserve.
+    function testRegisterReservesGasPerEntry() public {
+        uint64 reserve = blockMeta.ENTRY_GAS_RESERVE();
+        register(counterAddress, selector, DEFAULT_GAS);
+        uint64 second = FIRST_ENTRY_LIMIT - DEFAULT_GAS - reserve;
+        assertEq(blockMeta.maxRegistrableGasLimit(), second);
+
+        bytes4 foo = bytes4(keccak256("foo()"));
+        vm.expectRevert(IBlockMeta.GasCapExceeded.selector);
+        register(counterAddress, foo, second + 1);
+
+        register(counterAddress, foo, second);
+        assertEq(blockMeta.maxRegistrableGasLimit(), 0);
+
+        // A third entry with a gas limit of 1 does not fit: its reserve has no room left.
+        vm.expectRevert(IBlockMeta.GasCapExceeded.selector);
+        register(counterAddress, bytes4(keccak256("bar()")), 1);
     }
 
     /// @dev Test to ensure 'register' reverts if selector already exists.
@@ -418,24 +446,28 @@ contract BlockMetaTest is Test {
         blockMeta.updateExecutionOrder(executionOrder);
     }
 
-    /// @dev Test to ensure 'updateExecutionOrder' accepts a total exactly at the 63/64
-    /// forwarding-rule bound of 'blockPrologueGasCap' (1_000_000 set in setUp -> bound is
-    /// exactly 984_375).
-    function testUpdateExecutionOrderAtExact63_64BoundarySucceeds() public {
-        uint256[] memory executionOrder = new uint256[](1);
-        executionOrder[0] = packExecution(counterAddress, selector, 984_375);
+    /// @dev Test to ensure 'updateExecutionOrder' accepts two entries whose gas limits and reserves fill the budget
+    /// of 'blockPrologueGasCap' exactly.
+    function testUpdateExecutionOrderAtTheBudgetSucceeds() public {
+        uint64 second = FIRST_ENTRY_LIMIT - DEFAULT_GAS - blockMeta.ENTRY_GAS_RESERVE();
+        uint256[] memory executionOrder = new uint256[](2);
+        executionOrder[0] = packExecution(counterAddress, selector, DEFAULT_GAS);
+        executionOrder[1] = packExecution(counterAddress, bytes4(keccak256("foo()")), second);
 
         vm.prank(admin);
         blockMeta.updateExecutionOrder(executionOrder);
 
-        assertEq(blockMeta.totalGasAllocated(), 984_375);
+        assertEq(blockMeta.totalGasAllocated(), DEFAULT_GAS + second);
+        assertEq(blockMeta.maxRegistrableGasLimit(), 0);
     }
 
-    /// @dev Test to ensure 'updateExecutionOrder' reverts one gas unit above the 63/64
-    /// forwarding-rule bound, even though it is still within the raw 'blockPrologueGasCap'.
-    function testUpdateExecutionOrderOneGasAbove63_64BoundaryReverts() public {
-        uint256[] memory executionOrder = new uint256[](1);
-        executionOrder[0] = packExecution(counterAddress, selector, 984_376);
+    /// @dev Test to ensure 'updateExecutionOrder' reverts one gas unit above the budget, counting the reserve of
+    /// every entry.
+    function testUpdateExecutionOrderOneGasAboveTheBudgetReverts() public {
+        uint64 second = FIRST_ENTRY_LIMIT - DEFAULT_GAS - blockMeta.ENTRY_GAS_RESERVE();
+        uint256[] memory executionOrder = new uint256[](2);
+        executionOrder[0] = packExecution(counterAddress, selector, DEFAULT_GAS);
+        executionOrder[1] = packExecution(counterAddress, bytes4(keccak256("foo()")), second + 1);
 
         vm.prank(admin);
         vm.expectRevert(IBlockMeta.GasCapExceeded.selector);
@@ -569,6 +601,76 @@ contract BlockMetaTest is Test {
         assertEq(counter.counter(), 1);
     }
 
+    /// @dev Test to ensure 'blockPrologue' logs the first MAX_LOGGED_RETURN_DATA bytes of a longer return data.
+    function testBlockPrologueLogsAPrefixOfLongReturnData() public {
+        LongRevert longRevert = new LongRevert();
+        register(address(longRevert), LongRevert.fail.selector, 200_000);
+        register(counterAddress, selector);
+
+        bytes memory prefix = new bytes(blockMeta.MAX_LOGGED_RETURN_DATA());
+        for (uint256 i = 0; i < prefix.length; i++) {
+            // Byte i is i mod 256, as LongRevert returns.
+            // forge-lint: disable-next-line(unsafe-typecast)
+            prefix[i] = bytes1(uint8(i));
+        }
+
+        vm.expectEmit(true, true, false, true);
+        emit IBlockMeta.CallFailed(address(longRevert), LongRevert.fail.selector, prefix);
+        vm.expectEmit(true, true, false, false);
+        emit IBlockMeta.CallSucceeded(counterAddress, selector);
+
+        vm.prank(LibUtils.VM_SIGNER);
+        blockMeta.blockPrologue();
+        assertEq(counter.counter(), 1);
+    }
+
+    /// @dev Test to ensure an entry cannot change the entry list, the cap or the implementation while
+    /// 'blockPrologue' runs, even when its target is the owner: each such call fails, the loop continues, and the
+    /// entries are those registered before the call.
+    function testBlockPrologueRefusesChangesFromItsEntries() public {
+        OwnerEntry ownerEntry = new OwnerEntry(blockMeta, counterAddress, address(new BlockMeta()));
+        bytes4[5] memory changes = [
+            OwnerEntry.deregisterFirst.selector,
+            OwnerEntry.registerAnother.selector,
+            OwnerEntry.replaceOrder.selector,
+            OwnerEntry.raiseCap.selector,
+            OwnerEntry.upgrade.selector
+        ];
+        for (uint256 i = 0; i < changes.length; i++) {
+            register(address(ownerEntry), changes[i], DEFAULT_GAS);
+        }
+        register(counterAddress, selector);
+
+        vm.prank(admin);
+        blockMeta.transferOwnership(address(ownerEntry));
+        vm.prank(address(ownerEntry));
+        blockMeta.acceptOwnership();
+        address implementation = address(uint160(uint256(vm.load(address(blockMeta), ERC1967Utils.IMPLEMENTATION_SLOT))));
+
+        bytes memory refused = abi.encodeWithSignature("ReentrancyGuardReentrantCall()");
+        for (uint256 i = 0; i < changes.length; i++) {
+            vm.expectEmit(true, true, false, true);
+            emit IBlockMeta.CallFailed(address(ownerEntry), changes[i], refused);
+        }
+        vm.expectEmit(true, true, false, false);
+        emit IBlockMeta.CallSucceeded(counterAddress, selector);
+
+        vm.prank(LibUtils.VM_SIGNER);
+        blockMeta.blockPrologue();
+
+        (address[] memory targets, bytes4[] memory selectors) = blockMeta.getExecutions();
+        assertEq(targets.length, changes.length + 1);
+        assertEq(selectors[0], changes[0]);
+        assertEq(blockMeta.totalGasAllocated(), DEFAULT_GAS * (changes.length + 1));
+        assertEq(blockMeta.blockPrologueGasCap(), 1_000_000);
+        assertEq(address(uint160(uint256(vm.load(address(blockMeta), ERC1967Utils.IMPLEMENTATION_SLOT)))), implementation);
+        assertEq(counter.counter(), 1);
+
+        // Outside the prologue the same owner calls succeed.
+        ownerEntry.raiseCap();
+        assertEq(blockMeta.blockPrologueGasCap(), 2_000_000);
+    }
+
     /// @dev Test to ensure 'setBlockPrologueGasCap' reverts if caller is not the owner.
     function testSetBlockPrologueGasCapRevertsIfNotOwner() public {
         vm.prank(alice);
@@ -592,26 +694,56 @@ contract BlockMetaTest is Test {
         blockMeta.setBlockPrologueGasCap(40_000);
     }
 
-    /// @dev Test to ensure 'setBlockPrologueGasCap' accepts a cap whose 63/64 forwarding-rule
-    /// bound exactly covers the already-allocated budget (50_794 -> floor(50_794*63/64) ==
-    /// 50_000 == DEFAULT_GAS).
-    function testSetBlockPrologueGasCapAtExact63_64BoundarySucceeds() public {
+    /// @dev Test to ensure 'setBlockPrologueGasCap' accepts the smallest cap whose budget covers one DEFAULT_GAS entry
+    /// and its reserve.
+    function testSetBlockPrologueGasCapAtTheBudgetSucceeds() public {
         register(counterAddress, selector, DEFAULT_GAS);
 
         vm.prank(admin);
-        blockMeta.setBlockPrologueGasCap(50_794);
+        blockMeta.setBlockPrologueGasCap(ONE_ENTRY_CAP);
 
-        assertEq(blockMeta.blockPrologueGasCap(), 50_794);
+        assertEq(blockMeta.blockPrologueGasCap(), ONE_ENTRY_CAP);
+        assertEq(blockMeta.maxRegistrableGasLimit(), 0);
     }
 
-    /// @dev Test to ensure 'setBlockPrologueGasCap' reverts one gas unit below the 63/64
-    /// boundary (50_793 -> floor(50_793*63/64) == 49_999 < DEFAULT_GAS == 50_000).
-    function testSetBlockPrologueGasCapJustBelow63_64BoundaryReverts() public {
+    /// @dev Test to ensure 'setBlockPrologueGasCap' reverts one gas unit below that cap.
+    function testSetBlockPrologueGasCapJustBelowTheBudgetReverts() public {
         register(counterAddress, selector, DEFAULT_GAS);
 
         vm.prank(admin);
         vm.expectRevert(IBlockMeta.InvalidGasCap.selector);
-        blockMeta.setBlockPrologueGasCap(50_793);
+        blockMeta.setBlockPrologueGasCap(ONE_ENTRY_CAP - 1);
+    }
+
+    /// @dev Test to ensure 'setBlockPrologueGasCap' accepts MAX_BLOCK_PROLOGUE_GAS_CAP, the gas limit of the
+    /// block-metadata transaction, and refuses a cap above it.
+    function testSetBlockPrologueGasCapRefusesACapAboveTheMaximum() public {
+        uint64 max = blockMeta.MAX_BLOCK_PROLOGUE_GAS_CAP();
+        assertEq(max, 16_777_216);
+
+        vm.prank(admin);
+        vm.expectRevert(IBlockMeta.InvalidGasCap.selector);
+        blockMeta.setBlockPrologueGasCap(max + 1);
+
+        vm.prank(admin);
+        blockMeta.setBlockPrologueGasCap(max);
+        assertEq(blockMeta.blockPrologueGasCap(), max);
+    }
+
+    /// @dev Test to ensure 'initialize' refuses a zero cap and a cap above MAX_BLOCK_PROLOGUE_GAS_CAP.
+    function testInitializeRefusesAnInvalidCap() public {
+        BlockMeta impl = new BlockMeta();
+        uint64 max = impl.MAX_BLOCK_PROLOGUE_GAS_CAP();
+
+        vm.expectRevert(IBlockMeta.InvalidGasCap.selector);
+        new ERC1967Proxy(address(impl), abi.encodeCall(BlockMeta.initialize, (admin, max + 1)));
+
+        vm.expectRevert(IBlockMeta.InvalidGasCap.selector);
+        new ERC1967Proxy(address(impl), abi.encodeCall(BlockMeta.initialize, (admin, 0)));
+
+        BlockMeta atMax =
+            BlockMeta(address(new ERC1967Proxy(address(impl), abi.encodeCall(BlockMeta.initialize, (admin, max)))));
+        assertEq(atMax.blockPrologueGasCap(), max);
     }
 
     /// @dev Test to ensure 'setBlockPrologueGasCap' updates the cap.
@@ -652,10 +784,8 @@ contract BlockMetaTest is Test {
     /// @dev Test to ensure 'register' succeeds again once 'deregister' frees enough budget
     /// under a gas cap that was fully consumed.
     function testRegisterSucceedsAfterDeregisterFreesBudget() public {
-        // 50_794 is the smallest cap whose 63/64-forwarding-rule bound
-        // (floor(50_794 * 63 / 64) == 50_000) exactly covers a single DEFAULT_GAS entry,
-        // so it fits one but not two.
-        uint64 cap = 50_794;
+        // The smallest cap whose budget covers a single DEFAULT_GAS entry, so it fits one but not two.
+        uint64 cap = ONE_ENTRY_CAP;
         vm.prank(admin);
         blockMeta.setBlockPrologueGasCap(cap);
 
@@ -995,6 +1125,55 @@ contract FailingContract {
     error Fail();
     function fail() external pure {
         revert Fail();
+    }
+}
+
+/// @dev Reverts with 1_000 bytes of return data whose byte i is i mod 256.
+contract LongRevert {
+    function fail() external pure {
+        bytes memory data = new bytes(1_000);
+        for (uint256 i = 0; i < data.length; i++) {
+            // forge-lint: disable-next-line(unsafe-typecast)
+            data[i] = bytes1(uint8(i));
+        }
+        assembly {
+            revert(add(data, 32), mload(data))
+        }
+    }
+}
+
+/// @dev Owner of a BlockMeta whose functions, registered as BlockMeta entries, try to change it.
+contract OwnerEntry {
+    BlockMeta immutable BLOCK_META;
+    address immutable COUNTER;
+    address immutable NEXT_IMPLEMENTATION;
+
+    constructor(BlockMeta _blockMeta, address _counter, address _nextImplementation) {
+        BLOCK_META = _blockMeta;
+        COUNTER = _counter;
+        NEXT_IMPLEMENTATION = _nextImplementation;
+    }
+
+    function deregisterFirst() external {
+        BLOCK_META.deregisterAt(0);
+    }
+
+    function registerAnother() external {
+        BLOCK_META.register(COUNTER, bytes4(keccak256("another()")), 1);
+    }
+
+    function replaceOrder() external {
+        uint256[] memory order = new uint256[](1);
+        order[0] = (uint256(uint160(COUNTER)) << 96) | (uint256(uint32(Counter.increment.selector)) << 64) | 1;
+        BLOCK_META.updateExecutionOrder(order);
+    }
+
+    function raiseCap() external {
+        BLOCK_META.setBlockPrologueGasCap(2_000_000);
+    }
+
+    function upgrade() external {
+        BLOCK_META.upgradeToAndCall(NEXT_IMPLEMENTATION, "");
     }
 }
 

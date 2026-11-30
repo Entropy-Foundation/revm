@@ -106,7 +106,7 @@ contract InitializeCycleMonitoring is GovSubmitAction {
     /// @dev Reverts, with the reason BlockMeta.register would give, when the registration this
     /// script is about to submit cannot succeed against the chain's current state: register is
     /// owner-only, and it refuses a zero gas limit, a target without code, a pair that is already
-    /// registered, and a total allocation over the callable share of the block prologue gas cap.
+    /// registered, and a gas limit above BlockMeta.maxRegistrableGasLimit().
     function checkRegistrable() internal view {
         requireOwnedByWallet(blockMetadata, "BlockMetadata");
         require(selectorGasLimit > 0, "SelectorGasLimit must be greater than zero");
@@ -131,20 +131,14 @@ contract InitializeCycleMonitoring is GovSubmitAction {
             }
         }
 
-        // The same bound BlockMeta.register applies: the sum of every registered entry's gas
-        // limit must stay within the share of the block prologue gas cap that the 63/64
-        // forwarding rule leaves callable.
-        uint64 gasCap = blockMeta.blockPrologueGasCap();
-        uint64 allocated = blockMeta.totalGasAllocated();
-        uint256 callableCap = (uint256(gasCap) * 63) / 64;
-        console.log("Block prologue gas cap: ", gasCap);
-        console.log("Gas already allocated to other entries: ", allocated);
+        // The bound BlockMeta.register applies, which also reserves gas for each entry and for the
+        // prologue itself (BlockMeta.ENTRY_GAS_RESERVE, BlockMeta.PROLOGUE_GAS_RESERVE).
+        uint64 largest = blockMeta.maxRegistrableGasLimit();
+        console.log("Block prologue gas cap: ", blockMeta.blockPrologueGasCap());
+        console.log("Gas already allocated to other entries: ", blockMeta.totalGasAllocated());
         console.log("Selector gas limit: ", selectorGasLimit);
-        console.log("Largest selector gas limit that fits: ", callableCap > allocated ? callableCap - allocated : 0);
-        require(
-            uint256(allocated) + selectorGasLimit <= callableCap,
-            "SelectorGasLimit exceeds the callable share of the block prologue gas cap"
-        );
+        console.log("Largest selector gas limit that fits: ", largest);
+        require(selectorGasLimit <= largest, "SelectorGasLimit exceeds BlockMeta.maxRegistrableGasLimit()");
     }
 }
 

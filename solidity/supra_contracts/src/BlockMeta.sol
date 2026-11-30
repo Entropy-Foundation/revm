@@ -4,6 +4,7 @@ pragma solidity 0.8.34;
 import {OwnableUpgradeable} from "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
 import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol";
 import {UUPSUpgradeable} from "@openzeppelin/contracts/proxy/utils/UUPSUpgradeable.sol";
+import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {LibUtils} from "./libraries/LibUtils.sol";
 import {IBlockMeta} from "./interfaces/IBlockMeta.sol";
 
@@ -23,13 +24,45 @@ import {IBlockMeta} from "./interfaces/IBlockMeta.sol";
  *    slot). An owner that no longer wants a nominated account to take over must cancel explicitly with
  *    'transferOwnership(address(0))' or replace it with a new nomination.
  *  - 'renounceOwnership' always reverts with OwnershipRenunciationDisabled, as on MultisigBeacon.
+ *
+ * Gas (Entropy-Foundation/smr-moonshot#5339):
+ *  - The node executes the block-metadata transaction with the gas limit MAX_BLOCK_PROLOGUE_GAS_CAP, and the cap
+ *    cannot be set above it.
+ *  - Each entry's call receives the entry's whole gas limit, and blockPrologue completes, whatever the targets do:
+ *    the registration checks keep the sum of the entries' gas limits, ENTRY_GAS_RESERVE per entry and
+ *    PROLOGUE_GAS_RESERVE within the share of the cap that two forwarding steps leave callable, the proxy's
+ *    DELEGATECALL to this implementation and the CALL to each entry, each of which keeps 1/64 of the gas.
+ *  - blockPrologue's own cost per entry does not depend on what a target returns, and the entry list, the cap and
+ *    the implementation cannot change while it runs.
  */
 
-contract BlockMeta is Ownable2StepUpgradeable, UUPSUpgradeable, IBlockMeta {
+contract BlockMeta is Ownable2StepUpgradeable, UUPSUpgradeable, ReentrancyGuardTransient, IBlockMeta {
     using LibUtils for address;
 
     /// @dev Mask to extract the (target | selector) key, zeroing out the gas limit bits.
     uint256 private constant KEY_MASK = type(uint256).max << 64;
+
+    /// @notice Largest block prologue gas cap: the gas limit the node executes the block-metadata transaction with,
+    ///         DEFAULT_BLOCK_METADATA_GAS_LIMIT in crates/supra-extension/src/transactions/block_metadata.rs,
+    ///         EIP-7825's per-transaction gas cap of 2^24.
+    uint64 public constant MAX_BLOCK_PROLOGUE_GAS_CAP = 16_777_216;
+
+    /// @notice Gas the registration checks reserve for each entry in addition to its gas limit, for blockPrologue's
+    ///         own cost for the entry: reading it, calling its target and emitting CallSucceeded or CallFailed.
+    /// @dev 10,924 gas measured for an entry whose target is a cold EIP-7702-delegated account with a cold delegate
+    ///      and returns more than MAX_LOGGED_RETURN_DATA bytes, under revm's Prague and Osaka gas schedules
+    ///      (crates/ee-tests/src/block_prologue_gas.rs), plus 50% rounded up to a multiple of 500.
+    uint64 public constant ENTRY_GAS_RESERVE = 16_500;
+
+    /// @notice Gas the registration checks reserve once, for the work outside the entries: the proxy's dispatch to
+    ///         this implementation, the caller check, the reentrancy guard, reading the entry count, and expanding
+    ///         the memory CallFailed is logged from.
+    /// @dev 7,866 gas measured in the same test, plus 50% rounded up to a multiple of 500.
+    uint64 public constant PROLOGUE_GAS_RESERVE = 12_000;
+
+    /// @notice Largest number of bytes of a failed call's return data that CallFailed logs: the first
+    ///         MAX_LOGGED_RETURN_DATA bytes of a longer return data are logged.
+    uint256 public constant MAX_LOGGED_RETURN_DATA = 128;
 
     /**
      * :::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
@@ -37,8 +70,8 @@ contract BlockMeta is Ownable2StepUpgradeable, UUPSUpgradeable, IBlockMeta {
      * :::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
      */
 
-    /// @notice Total gas cap for the entire blockPrologue execution.
-    /// @dev Checked at registration time; sum of all per-entry gas limits must not exceed this.
+    /// @notice Gas cap of blockPrologue, at most MAX_BLOCK_PROLOGUE_GAS_CAP.
+    /// @dev Checked at registration time: the entries' gas limits and reserves must fit in entryGasBudget of it.
     uint64 public blockPrologueGasCap;
 
     /// @notice Sum of all per-entry gas limits.
@@ -61,12 +94,12 @@ contract BlockMeta is Ownable2StepUpgradeable, UUPSUpgradeable, IBlockMeta {
 
     /// @notice Initializes the owner and sets the block prologue gas cap.
     /// @param _initialOwner Address of the contract owner.
-    /// @param _gasCap Total gas cap for blockPrologue execution (sum of per-entry gas limits must not exceed this).
+    /// @param _gasCap Block prologue gas cap, greater than zero and at most MAX_BLOCK_PROLOGUE_GAS_CAP.
     function initialize(address _initialOwner, uint64 _gasCap) public initializer {
         __Ownable_init(_initialOwner);
         // A no-op in OZ 5.x; called so the initializer chain stays complete if Ownable2Step gains state to set up.
         __Ownable2Step_init();
-        require(_gasCap > 0, InvalidGasCap());
+        require(_gasCap > 0 && _gasCap <= MAX_BLOCK_PROLOGUE_GAS_CAP, InvalidGasCap());
         blockPrologueGasCap = _gasCap;
     }
 
@@ -80,16 +113,16 @@ contract BlockMeta is Ownable2StepUpgradeable, UUPSUpgradeable, IBlockMeta {
     /// @param _targetContract The target contract address.
     /// @param _selector Function selector to be called on target contract.
     /// @param _gasLimit Gas limit for this function.
-    function register(address _targetContract, bytes4 _selector, uint64 _gasLimit) external onlyOwner {
+    function register(address _targetContract, bytes4 _selector, uint64 _gasLimit) external onlyOwner nonReentrant {
         _targetContract.validateContractAddress();
 
         require(_selector != bytes4(0), InvalidSelector());
         require(_gasLimit > 0, InvalidGasLimit());
-        // Widen to uint256 so a near-uint64-max totalGasAllocated can't overflow the addition
-        // and mask the intended GasCapExceeded() error behind a raw arithmetic Panic(0x11).
-        // Make sure that 63/64 forwarding rule will be actual for totalGasAllocated for the registered entries.
-        uint256 upperBound = forwardingRuleCompatibleUpperBoundGasCap(blockPrologueGasCap);
-        require(uint256(totalGasAllocated) + _gasLimit <= upperBound, GasCapExceeded());
+        // Widened to uint256, so that a large _gasLimit fails with GasCapExceeded rather than an arithmetic Panic.
+        require(
+            fitsGasBudget(uint256(totalGasAllocated) + _gasLimit, executions.length + 1, blockPrologueGasCap),
+            GasCapExceeded()
+        );
 
         uint256 executionEntry = packExecution(_targetContract, _selector);
 
@@ -106,7 +139,7 @@ contract BlockMeta is Ownable2StepUpgradeable, UUPSUpgradeable, IBlockMeta {
     /// @notice Deregisters a function selector.
     /// @param _targetContract The target contract address.
     /// @param _selector The function selector to deregister.
-    function deregister(address _targetContract, bytes4 _selector) external onlyOwner {
+    function deregister(address _targetContract, bytes4 _selector) external onlyOwner nonReentrant {
         uint256 executionEntry = packExecution(_targetContract, _selector);
         
         uint256 index = findIndex(executionEntry);
@@ -115,7 +148,7 @@ contract BlockMeta is Ownable2StepUpgradeable, UUPSUpgradeable, IBlockMeta {
 
     /// @notice Deregisters a function selector.
     /// @param _index Index in the `executions` array.
-    function deregisterAt(uint256 _index) external onlyOwner {
+    function deregisterAt(uint256 _index) external onlyOwner nonReentrant {
         require(_index < executions.length, InvalidIndex());
         removeAt(_index);
     }
@@ -123,16 +156,15 @@ contract BlockMeta is Ownable2StepUpgradeable, UUPSUpgradeable, IBlockMeta {
     /// @notice Updates the entire execution order.
     /// @dev _executions entries must be packed as [target(160) | selector(32) | gasLimit(64)]
     /// @param _executions An array of packed execution entries representing the new execution order.
-    function updateExecutionOrder(uint256[] calldata _executions) external onlyOwner {
+    function updateExecutionOrder(uint256[] calldata _executions) external onlyOwner nonReentrant {
         uint256 inputCount = _executions.length;
         require(inputCount > 0, InvalidExecutionsLength());
 
         // Clear existing array
         delete executions;
-        uint256 upperBound = forwardingRuleCompatibleUpperBoundGasCap(blockPrologueGasCap);
+        uint64 cap = blockPrologueGasCap;
 
-        // Accumulate in uint256 so a run of near-uint64-max gas limits can't overflow the
-        // running total and mask the intended GasCapExceeded() error behind Panic(0x11).
+        // Accumulated in uint256, so that large gas limits fail with GasCapExceeded rather than an arithmetic Panic.
         uint256 newTotalGas = 0;
 
         for (uint256 i = 0; i < inputCount; i++) {
@@ -150,23 +182,24 @@ contract BlockMeta is Ownable2StepUpgradeable, UUPSUpgradeable, IBlockMeta {
 
             executions.push(inputExecution);
             newTotalGas += gasLimit;
-            require(newTotalGas <= upperBound, GasCapExceeded());
+            require(fitsGasBudget(newTotalGas, i + 1, cap), GasCapExceeded());
         }
 
-        // Safe to downcast: the loop's require guarantees newTotalGas <= blockPrologueGasCap,
-        // which is itself a uint64, so it always fits.
+        // The loop's require keeps newTotalGas within entryGasBudget(cap), which is below the uint64 cap.
         totalGasAllocated = uint64(newTotalGas);
 
         emit ExecutionOrderUpdated(_executions);
     }
 
-    /// @notice Sets the total gas cap for the block prologue.
-    /// @param _cap The new total gas cap (where _cap * 63/64 >= current total allocated gas).
-    /// @dev This function should be used with caution, the increase should be cross-checked with downstream block-metadata
-    ///      transaction gas-limit value and the new value should never exceed it.
-    function setBlockPrologueGasCap(uint64 _cap) external onlyOwner {
-        uint256 upperBound = forwardingRuleCompatibleUpperBoundGasCap(_cap);
-        require(_cap > 0 && upperBound >= totalGasAllocated, InvalidGasCap());
+    /// @notice Sets the block prologue gas cap.
+    /// @param _cap The new cap: greater than zero, at most MAX_BLOCK_PROLOGUE_GAS_CAP, and with an entryGasBudget that
+    ///        covers the registered entries' gas limits and reserves.
+    function setBlockPrologueGasCap(uint64 _cap) external onlyOwner nonReentrant {
+        require(
+            _cap > 0 && _cap <= MAX_BLOCK_PROLOGUE_GAS_CAP
+                && fitsGasBudget(totalGasAllocated, executions.length, _cap),
+            InvalidGasCap()
+        );
         blockPrologueGasCap = _cap;
         emit BlockPrologueGasCapUpdated(_cap);
     }
@@ -210,20 +243,23 @@ contract BlockMeta is Ownable2StepUpgradeable, UUPSUpgradeable, IBlockMeta {
         revert OwnershipRenunciationDisabled();
     }
 
-    /// @notice Calls all registered functions for the targets.
-    function blockPrologue() external {
+    /// @notice Calls every registered entry once, in order, with the entry's gas limit and its selector as the whole
+    ///         calldata, and emits CallSucceeded or CallFailed for it. A failed call does not stop the loop.
+    /// @dev Copies no return data except the prefix CallFailed logs, and logs it from the same memory for every
+    ///      entry, so that its cost per entry is bounded by ENTRY_GAS_RESERVE whatever a target returns.
+    ///      nonReentrant makes the functions that change the entry list, the cap or the implementation revert while
+    ///      the loop runs (Entropy-Foundation/smr-moonshot#5339).
+    function blockPrologue() external nonReentrant {
         msg.sender.enforceIsVmSigner();     // Caller must be VM Signer
 
         uint256 len = executions.length;
         for (uint256 i = 0; i < len; i++) {
             uint256 entry = executions[i];
-            uint64 gasLimit = uint64(entry);
             (address target, bytes4 selector) = unpackExecution(entry);
-            (bool ok, bytes memory data) = target.call{gas: gasLimit}(abi.encodePacked(selector));
-            if (ok) {
-                emit CallSucceeded(target, selector); 
+            if (callEntry(target, selector, uint64(entry))) {
+                emit CallSucceeded(target, selector);
             } else {
-                emit CallFailed(target, selector, data);
+                emitCallFailed(target, selector);
             }
         }
     }
@@ -297,12 +333,55 @@ contract BlockMeta is Ownable2StepUpgradeable, UUPSUpgradeable, IBlockMeta {
         emit SelectorDeregistered(target, selector, gasLimit);
     }
 
-    // Helps to calculate a loose upper bound (not an absolute mathematical identity guarantee
-    // as block-prologue intrinsic gas and execution overhead are not accounted for here)
-    // for the total gas allocated to registered entries, ensuring the 63/64 forwarding rule
-    // remains compatible with the total gas cap.
-    function forwardingRuleCompatibleUpperBoundGasCap(uint64 _cap) private pure returns (uint256) {
-        return uint256(_cap) * 63 / 64;
+    /// @notice Calls `_target` with `_selector` as the whole calldata and `_gasLimit` gas, copying none of the
+    ///         return data.
+    /// @return ok Whether the call succeeded.
+    function callEntry(address _target, bytes4 _selector, uint64 _gasLimit) private returns (bool ok) {
+        assembly ("memory-safe") {
+            // The selector is the call's 4 bytes of calldata, written to the scratch space.
+            mstore(0x00, _selector)
+            ok := call(and(_gasLimit, 0xffffffffffffffff), _target, 0, 0x00, 4, 0x00, 0x00)
+        }
+    }
+
+    /// @notice Emits CallFailed for the call that just returned, with the first MAX_LOGGED_RETURN_DATA bytes at most
+    ///         of its return data.
+    /// @dev The event's data, the ABI encoding of one 'bytes', is written after the free memory pointer, which is not
+    ///      advanced, so that every failed entry writes the same memory.
+    function emitCallFailed(address _target, bytes4 _selector) private {
+        bytes32 topic = IBlockMeta.CallFailed.selector;
+        assembly ("memory-safe") {
+            let size := returndatasize()
+            if gt(size, MAX_LOGGED_RETURN_DATA) { size := MAX_LOGGED_RETURN_DATA }
+            let ptr := mload(0x40)
+            mstore(ptr, 0x20)
+            mstore(add(ptr, 0x20), size)
+            // The word holding the end of the data is zeroed first, so that the encoding is padded with zeros.
+            mstore(add(add(ptr, 0x40), and(size, not(31))), 0)
+            returndatacopy(add(ptr, 0x40), 0, size)
+            log3(
+                ptr,
+                add(0x40, and(add(size, 31), not(31))),
+                topic,
+                and(_target, 0xffffffffffffffffffffffffffffffffffffffff),
+                and(_selector, shl(224, 0xffffffff))
+            )
+        }
+    }
+
+    /// @notice Largest sum of the entries' gas limits and ENTRY_GAS_RESERVE per entry that a cap of `_cap` admits.
+    /// @dev Two forwarding steps each keep 1/64 of the gas: the proxy's DELEGATECALL to this implementation and the
+    ///      CALL to each entry. Of the transaction's gas limit, which is at least `_cap`, at least 63/64 * 63/64 *
+    ///      `_cap` less PROLOGUE_GAS_RESERVE is therefore available to the entries, and with this budget each entry's
+    ///      call receives its whole gas limit and blockPrologue completes even when every entry spends all of it.
+    function entryGasBudget(uint64 _cap) private pure returns (uint256) {
+        uint256 forwardable = uint256(_cap) * 63 * 63 / (64 * 64);
+        return forwardable > PROLOGUE_GAS_RESERVE ? forwardable - PROLOGUE_GAS_RESERVE : 0;
+    }
+
+    /// @notice Whether `_entryCount` entries whose gas limits sum to `_totalGas` fit in a cap of `_cap`.
+    function fitsGasBudget(uint256 _totalGas, uint256 _entryCount, uint64 _cap) private pure returns (bool) {
+        return _totalGas + _entryCount * ENTRY_GAS_RESERVE <= entryGasBudget(_cap);
     }
 
 
@@ -311,6 +390,15 @@ contract BlockMeta is Ownable2StepUpgradeable, UUPSUpgradeable, IBlockMeta {
      *                                                                    VIEW FUNCTIONS
      * :::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
      */
+
+    /// @inheritdoc IBlockMeta
+    function maxRegistrableGasLimit() external view returns (uint64) {
+        uint256 budget = entryGasBudget(blockPrologueGasCap);
+        uint256 committed = uint256(totalGasAllocated) + (executions.length + 1) * ENTRY_GAS_RESERVE;
+        // The budget is below the uint64 cap, so the difference fits.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        return budget > committed ? uint64(budget - committed) : 0;
+    }
 
     /// @notice Returns all registered functions in their current execution order.
     /// @return targets An array of target contract addresses corresponding to each registered function.
@@ -421,5 +509,6 @@ contract BlockMeta is Ownable2StepUpgradeable, UUPSUpgradeable, IBlockMeta {
     /// @dev called by 'upgradeTo' and 'upgradeToAndCall' in UUPSUpgradeable
     /// @dev must be called by 'owner'
     /// @param newImplementation address of the new implementation
-    function _authorizeUpgrade(address newImplementation) internal virtual override onlyOwner{ }
+    /// @dev nonReentrant: the implementation does not change while blockPrologue runs.
+    function _authorizeUpgrade(address newImplementation) internal virtual override onlyOwner nonReentrant { }
 }

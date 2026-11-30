@@ -143,8 +143,8 @@ contract ConfigFacet is IConfigFacet, IFacetSelectors {
     ///      so task-capacity growth stays possible without an upgrade here. That means increasing
     ///      these values is NOT automatically safe: before calling this with a higher capacity,
     ///      verify off-chain that the resulting worst-case `monitorCycleEnd()` gas cost still fits
-    ///      under `BlockMeta`'s registered gas limit for it, or `blockPrologue()` will start
-    ///      reverting/OOG-ing on that entry every block.
+    ///      under `BlockMeta`'s registered gas limit for it, or its call from `blockPrologue()` will
+    ///      run out of gas in every block, which emits `CallFailed` for it and stops the cycle.
     ///      The new capacity is also checked against the record sizing parameters in force after
     ///      the next cycle boundary (see `updateRecordSizingParameters`): the call reverts with
     ///      `LibCommon.CapacityAboveRecordGasLimit` if it exceeds their `maxCapacity`, the capacity
