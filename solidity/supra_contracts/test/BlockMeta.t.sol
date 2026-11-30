@@ -173,6 +173,29 @@ contract BlockMetaTest is Test {
         register(counterAddress, bytes4(keccak256("bar()")), 1);
     }
 
+    /// @dev Test to ensure 'register' accepts exactly the gas limits up to 'maxRegistrableGasLimit', at any cap and
+    /// with an entry already registered: one gas unit more reverts, and the limit itself fills the budget.
+    function testFuzzRegisterAcceptsUpToMaxRegistrableGasLimit(uint64 _cap, uint64 _first) public {
+        _cap = uint64(bound(_cap, ONE_ENTRY_CAP, blockMeta.MAX_BLOCK_PROLOGUE_GAS_CAP()));
+        vm.prank(admin);
+        blockMeta.setBlockPrologueGasCap(_cap);
+
+        _first = uint64(bound(_first, 1, blockMeta.maxRegistrableGasLimit()));
+        register(counterAddress, selector, _first);
+
+        uint64 max = blockMeta.maxRegistrableGasLimit();
+        bytes4 foo = bytes4(keccak256("foo()"));
+        vm.prank(admin);
+        vm.expectRevert(IBlockMeta.GasCapExceeded.selector);
+        blockMeta.register(counterAddress, foo, max + 1);
+
+        if (max == 0) {
+            return;
+        }
+        register(counterAddress, foo, max);
+        assertEq(blockMeta.maxRegistrableGasLimit(), 0);
+    }
+
     /// @dev Test to ensure 'register' reverts if selector already exists.
     function testRegisterRevertsIfSelectorAlreadyExists() public {
         testRegister();

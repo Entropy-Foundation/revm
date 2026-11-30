@@ -71,7 +71,8 @@ contract BlockMeta is Ownable2StepUpgradeable, UUPSUpgradeable, ReentrancyGuardT
      */
 
     /// @notice Gas cap of blockPrologue, at most MAX_BLOCK_PROLOGUE_GAS_CAP.
-    /// @dev Checked at registration time: the entries' gas limits and reserves must fit in entryGasBudget of it.
+    /// @dev Checked at registration time: the entries' gas limits and reserves must fit in entryGasBudget of it
+    ///      (gasBudgetLeft).
     uint64 public blockPrologueGasCap;
 
     /// @notice Sum of all per-entry gas limits.
@@ -118,11 +119,9 @@ contract BlockMeta is Ownable2StepUpgradeable, UUPSUpgradeable, ReentrancyGuardT
 
         require(_selector != bytes4(0), InvalidSelector());
         require(_gasLimit > 0, InvalidGasLimit());
-        // Widened to uint256, so that a large _gasLimit fails with GasCapExceeded rather than an arithmetic Panic.
-        require(
-            fitsGasBudget(uint256(totalGasAllocated) + _gasLimit, executions.length + 1, blockPrologueGasCap),
-            GasCapExceeded()
-        );
+        // The bound maxRegistrableGasLimit reports.
+        (bool fits, uint256 left) = gasBudgetLeft(totalGasAllocated, executions.length + 1, blockPrologueGasCap);
+        require(fits && _gasLimit <= left, GasCapExceeded());
 
         uint256 executionEntry = packExecution(_targetContract, _selector);
 
@@ -182,7 +181,8 @@ contract BlockMeta is Ownable2StepUpgradeable, UUPSUpgradeable, ReentrancyGuardT
 
             executions.push(inputExecution);
             newTotalGas += gasLimit;
-            require(fitsGasBudget(newTotalGas, i + 1, cap), GasCapExceeded());
+            (bool fits,) = gasBudgetLeft(newTotalGas, i + 1, cap);
+            require(fits, GasCapExceeded());
         }
 
         // The loop's require keeps newTotalGas within entryGasBudget(cap), which is below the uint64 cap.
@@ -193,13 +193,10 @@ contract BlockMeta is Ownable2StepUpgradeable, UUPSUpgradeable, ReentrancyGuardT
 
     /// @notice Sets the block prologue gas cap.
     /// @param _cap The new cap: greater than zero, at most MAX_BLOCK_PROLOGUE_GAS_CAP, and with an entryGasBudget that
-    ///        covers the registered entries' gas limits and reserves.
+    ///        covers the registered entries' gas limits and reserves (gasBudgetLeft).
     function setBlockPrologueGasCap(uint64 _cap) external onlyOwner nonReentrant {
-        require(
-            _cap > 0 && _cap <= MAX_BLOCK_PROLOGUE_GAS_CAP
-                && fitsGasBudget(totalGasAllocated, executions.length, _cap),
-            InvalidGasCap()
-        );
+        (bool fits,) = gasBudgetLeft(totalGasAllocated, executions.length, _cap);
+        require(_cap > 0 && _cap <= MAX_BLOCK_PROLOGUE_GAS_CAP && fits, InvalidGasCap());
         blockPrologueGasCap = _cap;
         emit BlockPrologueGasCapUpdated(_cap);
     }
@@ -379,9 +376,19 @@ contract BlockMeta is Ownable2StepUpgradeable, UUPSUpgradeable, ReentrancyGuardT
         return forwardable > PROLOGUE_GAS_RESERVE ? forwardable - PROLOGUE_GAS_RESERVE : 0;
     }
 
-    /// @notice Whether `_entryCount` entries whose gas limits sum to `_totalGas` fit in a cap of `_cap`.
-    function fitsGasBudget(uint256 _totalGas, uint256 _entryCount, uint64 _cap) private pure returns (bool) {
-        return _totalGas + _entryCount * ENTRY_GAS_RESERVE <= entryGasBudget(_cap);
+    /// @notice Whether `_entryCount` entries whose gas limits sum to `_totalGas` fit in a cap of `_cap`, and the gas
+    ///         the cap's budget leaves after them. Every check of the budget and maxRegistrableGasLimit read it.
+    /// @return fits Whether the entries' gas limits and ENTRY_GAS_RESERVE per entry are within entryGasBudget(_cap).
+    /// @return left The budget left after them, zero where they do not fit.
+    function gasBudgetLeft(uint256 _totalGas, uint256 _entryCount, uint64 _cap)
+        private
+        pure
+        returns (bool fits, uint256 left)
+    {
+        uint256 budget = entryGasBudget(_cap);
+        uint256 committed = _totalGas + _entryCount * ENTRY_GAS_RESERVE;
+        fits = committed <= budget;
+        left = fits ? budget - committed : 0;
     }
 
 
@@ -393,11 +400,11 @@ contract BlockMeta is Ownable2StepUpgradeable, UUPSUpgradeable, ReentrancyGuardT
 
     /// @inheritdoc IBlockMeta
     function maxRegistrableGasLimit() external view returns (uint64) {
-        uint256 budget = entryGasBudget(blockPrologueGasCap);
-        uint256 committed = uint256(totalGasAllocated) + (executions.length + 1) * ENTRY_GAS_RESERVE;
-        // The budget is below the uint64 cap, so the difference fits.
+        // The bound register applies to a new entry.
+        (, uint256 left) = gasBudgetLeft(totalGasAllocated, executions.length + 1, blockPrologueGasCap);
+        // The budget is below the uint64 cap, so what it leaves fits.
         // forge-lint: disable-next-line(unsafe-typecast)
-        return budget > committed ? uint64(budget - committed) : 0;
+        return uint64(left);
     }
 
     /// @notice Returns all registered functions in their current execution order.

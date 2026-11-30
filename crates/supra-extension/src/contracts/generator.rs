@@ -676,7 +676,7 @@ mod tests {
             ),
             (
                 "BlockMeta",
-                b256!("8a6b9522faa5861615ff847555594b28e52ec1aa812decb835b9e68b823221bb"),
+                b256!("af99feadabdce33222b3f11b695c7075b8d2388faeb6274573c70dd60c7f5975"),
             ),
             (
                 "ConfigFacet",
