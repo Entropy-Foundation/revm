@@ -138,7 +138,7 @@ contract ConfigFacet is IConfigFacet, IFacetSelectors {
     ///      `monitorCycleEnd()` is invoked once per block as a single registered entry in the
     ///      separate `BlockMeta` contract's `blockPrologue()` dispatch loop, under the fixed
     ///      per-entry gas limit it was registered with there (see `BlockMeta.getExecutionGasLimit`)
-    ///      and `BlockMeta`'s own `blockPrologueGasCap`. This contract has no on-chain reference to
+    ///      and `BlockMeta`'s registration budget. This contract has no on-chain reference to
     ///      `BlockMeta` and intentionally does not cap `_taskCapacity`/`_sysTaskCapacity` against it,
     ///      so task-capacity growth stays possible without an upgrade here. That means increasing
     ///      these values is NOT automatically safe: before calling this with a higher capacity,

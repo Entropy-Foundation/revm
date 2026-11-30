@@ -134,7 +134,6 @@ contract InitializeCycleMonitoring is GovSubmitAction {
         // The bound BlockMeta.register applies, which also reserves gas for each entry and for the
         // prologue itself (BlockMeta.ENTRY_GAS_RESERVE, BlockMeta.PROLOGUE_GAS_RESERVE).
         uint64 largest = blockMeta.maxRegistrableGasLimit();
-        console.log("Block prologue gas cap: ", blockMeta.blockPrologueGasCap());
         console.log("Gas already allocated to other entries: ", blockMeta.totalGasAllocated());
         console.log("Selector gas limit: ", selectorGasLimit);
         console.log("Largest selector gas limit that fits: ", largest);

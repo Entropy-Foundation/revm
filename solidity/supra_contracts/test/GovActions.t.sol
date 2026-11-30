@@ -104,8 +104,7 @@ contract UnexpectedRevertBlockMeta {
 }
 
 contract GovActionsTest is Test {
-    uint64 constant GAS_CAP = 16_777_216;
-    /// @dev BlockMeta.maxRegistrableGasLimit() with no entries at GAS_CAP: 63/64 * 63/64 of the cap, less
+    /// @dev BlockMeta.maxRegistrableGasLimit() with no entries: 63/64 * 63/64 of BLOCK_METADATA_GAS_LIMIT, less
     ///      PROLOGUE_GAS_RESERVE and the entry's ENTRY_GAS_RESERVE.
     uint64 constant FIRST_ENTRY_LIMIT = 16_228_524;
     uint64 constant SELECTOR_GAS_LIMIT = 9_000_000;
@@ -133,7 +132,7 @@ contract GovActionsTest is Test {
 
         // Owned by the wallet, as genesis deploys it.
         ERC1967Proxy blockMetaProxy = new ERC1967Proxy(
-            address(new BlockMeta()), abi.encodeCall(BlockMeta.initialize, (address(wallet), GAS_CAP))
+            address(new BlockMeta()), abi.encodeCall(BlockMeta.initialize, (address(wallet)))
         );
         blockMeta = BlockMeta(address(blockMetaProxy));
 
@@ -267,7 +266,7 @@ contract GovActionsTest is Test {
     /// registration at execution.
     function test_refusesABlockMetaTheWalletDoesNotOwn() public {
         ERC1967Proxy otherProxy =
-            new ERC1967Proxy(address(new BlockMeta()), abi.encodeCall(BlockMeta.initialize, (address(this), GAS_CAP)));
+            new ERC1967Proxy(address(new BlockMeta()), abi.encodeCall(BlockMeta.initialize, (address(this))));
         InitializeCycleMonitoringHarness script = new InitializeCycleMonitoringHarness();
         script.configure(payable(address(wallet)), address(otherProxy), registry, SELECTOR_GAS_LIMIT);
 

@@ -122,13 +122,13 @@ left-padded with zeros.
 - **Upper bound.** `BlockMeta.maxRegistrableGasLimit()`. The gas limits of all registered
   entries, `BlockMeta.ENTRY_GAS_RESERVE` (16,500) for each entry and
   `BlockMeta.PROLOGUE_GAS_RESERVE` (12,000) once must fit in 63/64 * 63/64 of
-  `BlockMeta.blockPrologueGasCap()`: the reserves cover `blockPrologue`'s own gas, and each 63/64
+  `BlockMeta.BLOCK_METADATA_GAS_LIMIT()`, 16,777,216, the gas limit the node executes the
+  block-metadata transaction with: the reserves cover `blockPrologue`'s own gas, and each 63/64
   is a forwarding step that keeps 1/64, the proxy's call to the implementation and the call to
   each entry. With them every entry receives its whole gas limit
   (Entropy-Foundation/smr-moonshot#5339). `BlockMeta.register` refuses a registration over it,
-  and `InitializeCycleMonitoring` refuses to submit one. The cap is at most 16,777,216
-  (`BlockMeta.MAX_BLOCK_PROLOGUE_GAS_CAP`), the gas limit the node executes the block-metadata
-  transaction with; at that cap with no other entries the bound is 16,228,524.
+  and `InitializeCycleMonitoring` refuses to submit one. With no other entries the bound is
+  16,228,524.
 - **Lower bound.** The worst-case cost of `monitorCycleEnd` at the registry's current
   `taskCapacity + sysTaskCapacity` (C), plus headroom. Tasks removed during a cycle stay in the
   ordered task list until `monitorCycleEnd` compacts it, so the worst case is a cycle end over

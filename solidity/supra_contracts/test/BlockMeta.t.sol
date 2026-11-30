@@ -32,7 +32,7 @@ contract BlockMetaTest is Test {
 
         // Deploy BlockMeta proxy
         BlockMeta blockMetaImpl = new BlockMeta();
-        bytes memory blockMetaInitData = abi.encodeCall(BlockMeta.initialize, (admin, 1_000_000));
+        bytes memory blockMetaInitData = abi.encodeCall(BlockMeta.initialize, (admin));
         ERC1967Proxy blockMetaProxy = new ERC1967Proxy(address(blockMetaImpl), blockMetaInitData);
         blockMeta = BlockMeta(address(blockMetaProxy));
 
@@ -48,12 +48,9 @@ contract BlockMetaTest is Test {
     }
 
     uint64 constant DEFAULT_GAS = 50_000;
-    /// @dev maxRegistrableGasLimit() with no entries at the 1_000_000 cap setUp sets: floor(1_000_000 * 3969 / 4096)
-    ///      less PROLOGUE_GAS_RESERVE and the entry's ENTRY_GAS_RESERVE.
-    uint64 constant FIRST_ENTRY_LIMIT = 940_494;
-    /// @dev The smallest cap whose budget covers one DEFAULT_GAS entry: floor(81_012 * 3969 / 4096) == 78_500 ==
-    ///      PROLOGUE_GAS_RESERVE + ENTRY_GAS_RESERVE + DEFAULT_GAS.
-    uint64 constant ONE_ENTRY_CAP = 81_012;
+    /// @dev maxRegistrableGasLimit() with no entries: floor(BLOCK_METADATA_GAS_LIMIT * 3969 / 4096), 16_257_024, less
+    ///      PROLOGUE_GAS_RESERVE and the entry's ENTRY_GAS_RESERVE.
+    uint64 constant FIRST_ENTRY_LIMIT = 16_228_524;
 
     /// @dev Helper function to register a selector with a default gas limit.
     /// @param _targetContract The target contract address.
@@ -129,15 +126,20 @@ contract BlockMetaTest is Test {
         register(counterAddress, selector, 0);
     }
 
-    /// @dev Test to ensure 'register' reverts if total allocated gas exceeds the cap.
+    /// @dev Test to ensure 'register' reverts if the entries' gas limits and reserves exceed the budget.
     function testRegisterRevertsIfGasCapExceeded() public {
-        register(counterAddress, selector, 800_000);
+        register(counterAddress, selector, 16_000_000);
 
         vm.expectRevert(IBlockMeta.GasCapExceeded.selector);
-        register(counterAddress, bytes4(keccak256("foo()")), 200_001);
+        register(counterAddress, bytes4(keccak256("foo()")), 300_000);
     }
 
-    /// @dev Test to ensure 'register' accepts a gas limit that fills the budget of 'blockPrologueGasCap' exactly, and
+    /// @dev Test to ensure the budget is that of the block-metadata transaction's gas limit, 2^24.
+    function testBlockMetadataGasLimit() public view {
+        assertEq(blockMeta.BLOCK_METADATA_GAS_LIMIT(), 16_777_216);
+    }
+
+    /// @dev Test to ensure 'register' accepts a gas limit that fills the budget exactly, and
     /// that 'maxRegistrableGasLimit' reports it beforehand and zero afterwards.
     function testRegisterAtTheBudgetSucceeds() public {
         assertEq(blockMeta.maxRegistrableGasLimit(), FIRST_ENTRY_LIMIT);
@@ -147,7 +149,7 @@ contract BlockMetaTest is Test {
     }
 
     /// @dev Test to ensure 'register' reverts one gas unit above the budget, even though it is still within
-    /// 63/64 of 'blockPrologueGasCap'.
+    /// 63/64 of BLOCK_METADATA_GAS_LIMIT.
     function testRegisterOneGasAboveTheBudgetReverts() public {
         vm.expectRevert(IBlockMeta.GasCapExceeded.selector);
         register(counterAddress, selector, FIRST_ENTRY_LIMIT + 1);
@@ -173,13 +175,9 @@ contract BlockMetaTest is Test {
         register(counterAddress, bytes4(keccak256("bar()")), 1);
     }
 
-    /// @dev Test to ensure 'register' accepts exactly the gas limits up to 'maxRegistrableGasLimit', at any cap and
-    /// with an entry already registered: one gas unit more reverts, and the limit itself fills the budget.
-    function testFuzzRegisterAcceptsUpToMaxRegistrableGasLimit(uint64 _cap, uint64 _first) public {
-        _cap = uint64(bound(_cap, ONE_ENTRY_CAP, blockMeta.MAX_BLOCK_PROLOGUE_GAS_CAP()));
-        vm.prank(admin);
-        blockMeta.setBlockPrologueGasCap(_cap);
-
+    /// @dev Test to ensure 'register' accepts exactly the gas limits up to 'maxRegistrableGasLimit' with an entry
+    /// already registered: one gas unit more reverts, and the limit itself fills the budget.
+    function testFuzzRegisterAcceptsUpToMaxRegistrableGasLimit(uint64 _first) public {
         _first = uint64(bound(_first, 1, blockMeta.maxRegistrableGasLimit()));
         register(counterAddress, selector, _first);
 
@@ -458,11 +456,11 @@ contract BlockMetaTest is Test {
         assertEq(selectorsList[0], failSelector);
     }
 
-    /// @dev Test to ensure 'updateExecutionOrder' reverts if total gas exceeds the block prologue gas cap.
+    /// @dev Test to ensure 'updateExecutionOrder' reverts if the entries' gas limits and reserves exceed the budget.
     function testUpdateExecutionOrderRevertsIfGasCapExceeded() public {
         uint256[] memory executionOrder = new uint256[](2);
-        executionOrder[0] = packExecution(counterAddress, selector, 600_000);
-        executionOrder[1] = packExecution(counterAddress, bytes4(keccak256("foo()")), 600_000);
+        executionOrder[0] = packExecution(counterAddress, selector, 9_000_000);
+        executionOrder[1] = packExecution(counterAddress, bytes4(keccak256("foo()")), 9_000_000);
 
         vm.prank(admin);
         vm.expectRevert(IBlockMeta.GasCapExceeded.selector);
@@ -470,7 +468,7 @@ contract BlockMetaTest is Test {
     }
 
     /// @dev Test to ensure 'updateExecutionOrder' accepts two entries whose gas limits and reserves fill the budget
-    /// of 'blockPrologueGasCap' exactly.
+    /// exactly.
     function testUpdateExecutionOrderAtTheBudgetSucceeds() public {
         uint64 second = FIRST_ENTRY_LIMIT - DEFAULT_GAS - blockMeta.ENTRY_GAS_RESERVE();
         uint256[] memory executionOrder = new uint256[](2);
@@ -647,16 +645,15 @@ contract BlockMetaTest is Test {
         assertEq(counter.counter(), 1);
     }
 
-    /// @dev Test to ensure an entry cannot change the entry list, the cap or the implementation while
+    /// @dev Test to ensure an entry cannot change the entry list or the implementation while
     /// 'blockPrologue' runs, even when its target is the owner: each such call fails, the loop continues, and the
     /// entries are those registered before the call.
     function testBlockPrologueRefusesChangesFromItsEntries() public {
         OwnerEntry ownerEntry = new OwnerEntry(blockMeta, counterAddress, address(new BlockMeta()));
-        bytes4[5] memory changes = [
+        bytes4[4] memory changes = [
             OwnerEntry.deregisterFirst.selector,
             OwnerEntry.registerAnother.selector,
             OwnerEntry.replaceOrder.selector,
-            OwnerEntry.raiseCap.selector,
             OwnerEntry.upgrade.selector
         ];
         for (uint256 i = 0; i < changes.length; i++) {
@@ -685,111 +682,13 @@ contract BlockMetaTest is Test {
         assertEq(targets.length, changes.length + 1);
         assertEq(selectors[0], changes[0]);
         assertEq(blockMeta.totalGasAllocated(), DEFAULT_GAS * (changes.length + 1));
-        assertEq(blockMeta.blockPrologueGasCap(), 1_000_000);
         assertEq(address(uint160(uint256(vm.load(address(blockMeta), ERC1967Utils.IMPLEMENTATION_SLOT)))), implementation);
         assertEq(counter.counter(), 1);
 
         // Outside the prologue the same owner calls succeed.
-        ownerEntry.raiseCap();
-        assertEq(blockMeta.blockPrologueGasCap(), 2_000_000);
-    }
-
-    /// @dev Test to ensure 'setBlockPrologueGasCap' reverts if caller is not the owner.
-    function testSetBlockPrologueGasCapRevertsIfNotOwner() public {
-        vm.prank(alice);
-        vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, alice));
-        blockMeta.setBlockPrologueGasCap(500_000);
-    }
-
-    /// @dev Test to ensure 'setBlockPrologueGasCap' reverts if cap is zero.
-    function testSetBlockPrologueGasCapRevertsIfZero() public {
-        vm.prank(admin);
-        vm.expectRevert(IBlockMeta.InvalidGasCap.selector);
-        blockMeta.setBlockPrologueGasCap(0);
-    }
-
-    /// @dev Test to ensure 'setBlockPrologueGasCap' reverts if new cap is below current total allocated gas.
-    function testSetBlockPrologueGasCapRevertsIfBelowAllocated() public {
-        register(counterAddress, selector, 50_000);
-
-        vm.prank(admin);
-        vm.expectRevert(IBlockMeta.InvalidGasCap.selector);
-        blockMeta.setBlockPrologueGasCap(40_000);
-    }
-
-    /// @dev Test to ensure 'setBlockPrologueGasCap' accepts the smallest cap whose budget covers one DEFAULT_GAS entry
-    /// and its reserve.
-    function testSetBlockPrologueGasCapAtTheBudgetSucceeds() public {
-        register(counterAddress, selector, DEFAULT_GAS);
-
-        vm.prank(admin);
-        blockMeta.setBlockPrologueGasCap(ONE_ENTRY_CAP);
-
-        assertEq(blockMeta.blockPrologueGasCap(), ONE_ENTRY_CAP);
-        assertEq(blockMeta.maxRegistrableGasLimit(), 0);
-    }
-
-    /// @dev Test to ensure 'setBlockPrologueGasCap' reverts one gas unit below that cap.
-    function testSetBlockPrologueGasCapJustBelowTheBudgetReverts() public {
-        register(counterAddress, selector, DEFAULT_GAS);
-
-        vm.prank(admin);
-        vm.expectRevert(IBlockMeta.InvalidGasCap.selector);
-        blockMeta.setBlockPrologueGasCap(ONE_ENTRY_CAP - 1);
-    }
-
-    /// @dev Test to ensure 'setBlockPrologueGasCap' accepts MAX_BLOCK_PROLOGUE_GAS_CAP, the gas limit of the
-    /// block-metadata transaction, and refuses a cap above it.
-    function testSetBlockPrologueGasCapRefusesACapAboveTheMaximum() public {
-        uint64 max = blockMeta.MAX_BLOCK_PROLOGUE_GAS_CAP();
-        assertEq(max, 16_777_216);
-
-        vm.prank(admin);
-        vm.expectRevert(IBlockMeta.InvalidGasCap.selector);
-        blockMeta.setBlockPrologueGasCap(max + 1);
-
-        vm.prank(admin);
-        blockMeta.setBlockPrologueGasCap(max);
-        assertEq(blockMeta.blockPrologueGasCap(), max);
-    }
-
-    /// @dev Test to ensure 'initialize' refuses a zero cap and a cap above MAX_BLOCK_PROLOGUE_GAS_CAP.
-    function testInitializeRefusesAnInvalidCap() public {
-        BlockMeta impl = new BlockMeta();
-        uint64 max = impl.MAX_BLOCK_PROLOGUE_GAS_CAP();
-
-        vm.expectRevert(IBlockMeta.InvalidGasCap.selector);
-        new ERC1967Proxy(address(impl), abi.encodeCall(BlockMeta.initialize, (admin, max + 1)));
-
-        vm.expectRevert(IBlockMeta.InvalidGasCap.selector);
-        new ERC1967Proxy(address(impl), abi.encodeCall(BlockMeta.initialize, (admin, 0)));
-
-        BlockMeta atMax =
-            BlockMeta(address(new ERC1967Proxy(address(impl), abi.encodeCall(BlockMeta.initialize, (admin, max)))));
-        assertEq(atMax.blockPrologueGasCap(), max);
-    }
-
-    /// @dev Test to ensure 'setBlockPrologueGasCap' updates the cap.
-    function testSetBlockPrologueGasCap() public {
-        vm.prank(admin);
-        blockMeta.setBlockPrologueGasCap(500_000);
-        assertEq(blockMeta.blockPrologueGasCap(), 500_000);
-    }
-
-    /// @dev Test to ensure 'setBlockPrologueGasCap' emits 'BlockPrologueGasCapUpdated'.
-    function testSetBlockPrologueGasCapEmitsEvent() public {
-        uint64 newCap = 500_000;
-
-        vm.expectEmit(true, false, false, false);
-        emit IBlockMeta.BlockPrologueGasCapUpdated(newCap);
-        
-        vm.prank(admin);
-        blockMeta.setBlockPrologueGasCap(newCap);
-    }
-
-    /// @dev Test to ensure 'blockPrologueGasCap' returns the gas cap set.
-    function testBlockPrologueGasCap() public {
-        assertEq(blockMeta.blockPrologueGasCap(), 1_000_000);
+        ownerEntry.registerAnother();
+        (targets,) = blockMeta.getExecutions();
+        assertEq(targets.length, changes.length + 2);
     }
 
     /// @dev Test to ensure 'totalGasAllocated' returns the sum of all registered gas limits.
@@ -804,15 +703,9 @@ contract BlockMetaTest is Test {
         assertEq(blockMeta.totalGasAllocated(), 0);
     }
 
-    /// @dev Test to ensure 'register' succeeds again once 'deregister' frees enough budget
-    /// under a gas cap that was fully consumed.
+    /// @dev Test to ensure 'register' succeeds again once 'deregister' frees enough budget, after an entry filled it.
     function testRegisterSucceedsAfterDeregisterFreesBudget() public {
-        // The smallest cap whose budget covers a single DEFAULT_GAS entry, so it fits one but not two.
-        uint64 cap = ONE_ENTRY_CAP;
-        vm.prank(admin);
-        blockMeta.setBlockPrologueGasCap(cap);
-
-        register(counterAddress, selector, DEFAULT_GAS);
+        register(counterAddress, selector, FIRST_ENTRY_LIMIT);
 
         bytes4 foo = bytes4(keccak256("foo()"));
         vm.expectRevert(IBlockMeta.GasCapExceeded.selector);
@@ -977,19 +870,17 @@ contract BlockMetaTest is Test {
         return spareImpl;
     }
 
-    /// @dev Asserts that `_account` can use every owner-only BlockMeta entry point: register, the gas cap
-    ///      setter and the UUPS upgrade authorisation. Each call leaves the contract usable for the next.
+    /// @dev Asserts that `_account` can use every owner-only BlockMeta entry point: register, deregister and the UUPS
+    ///      upgrade authorisation. Each call leaves the contract usable for the next.
     function assertHasOwnerPowers(address _account) private {
         BlockMeta newImpl = spareImplementation();
 
         vm.startPrank(_account);
         blockMeta.register(counterAddress, selector, DEFAULT_GAS);
         blockMeta.deregister(counterAddress, selector);
-        blockMeta.setBlockPrologueGasCap(2_000_000);
         blockMeta.upgradeToAndCall(address(newImpl), "");
         vm.stopPrank();
 
-        assertEq(blockMeta.blockPrologueGasCap(), 2_000_000);
         assertEq(address(uint160(uint256(vm.load(address(blockMeta), ERC1967Utils.IMPLEMENTATION_SLOT)))), address(newImpl));
     }
 
@@ -1001,10 +892,6 @@ contract BlockMetaTest is Test {
         vm.expectRevert(unauthorized);
         vm.prank(_account);
         blockMeta.register(counterAddress, selector, DEFAULT_GAS);
-
-        vm.expectRevert(unauthorized);
-        vm.prank(_account);
-        blockMeta.setBlockPrologueGasCap(2_000_000);
 
         vm.expectRevert(unauthorized);
         vm.prank(_account);
@@ -1191,10 +1078,6 @@ contract OwnerEntry {
         BLOCK_META.updateExecutionOrder(order);
     }
 
-    function raiseCap() external {
-        BLOCK_META.setBlockPrologueGasCap(2_000_000);
-    }
-
     function upgrade() external {
         BLOCK_META.upgradeToAndCall(NEXT_IMPLEMENTATION, "");
     }
@@ -1211,7 +1094,6 @@ contract BlockMetaWalletOwnershipTest is Test {
     address ownerB = address(0xB0B);
     address nominee = address(0xC0FFEE);
 
-    uint64 constant GAS_CAP = 1_000_000;
     uint64 constant TIMEOUT = 1 hours;
 
     function setUp() public {
@@ -1225,7 +1107,7 @@ contract BlockMetaWalletOwnershipTest is Test {
         wallet = MultiSignatureWallet(payable(walletProxy));
 
         ERC1967Proxy blockMetaProxy = new ERC1967Proxy(
-            address(new BlockMeta()), abi.encodeCall(BlockMeta.initialize, (address(wallet), GAS_CAP))
+            address(new BlockMeta()), abi.encodeCall(BlockMeta.initialize, (address(wallet)))
         );
         blockMeta = BlockMeta(address(blockMetaProxy));
 
@@ -1282,8 +1164,8 @@ contract BlockMetaWalletOwnershipTest is Test {
         assertEq(blockMeta.pendingOwner(), nominee);
 
         // Still the wallet's to govern while the nomination is pending.
-        executeThroughWallet(abi.encodeCall(IBlockMeta.setBlockPrologueGasCap, (2_000_000)));
-        assertEq(blockMeta.blockPrologueGasCap(), 2_000_000);
+        executeThroughWallet(abi.encodeCall(IBlockMeta.register, (address(counter), Counter.update.selector, 50_000)));
+        assertEq(blockMeta.getExecutionGasLimit(address(counter), Counter.update.selector), 50_000);
 
         vm.prank(nominee);
         blockMeta.acceptOwnership();

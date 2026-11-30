@@ -9,12 +9,12 @@
 //! bytecode: `supra_contracts` is compiled with the `production` Foundry profile only when Cargo's
 //! profile is release.
 //!
-//! The block prologue gas cap is `MAX_BLOCK_PROLOGUE_GAS_CAP`, and the entries' gas limits and
-//! reserves fill the budget `BlockMeta`'s registration checks allow at that cap exactly. Every
+//! The entries' gas limits and reserves fill the budget `BlockMeta`'s registration checks allow
+//! within `BLOCK_METADATA_GAS_LIMIT`, the transaction's gas limit, exactly. Every
 //! target is a cold EIP-7702-delegated account whose delegate is cold as well, and whose code
 //! spends its whole gas limit but at most 22 gas and reverts with as much return data as the rest
 //! pays for, or runs out of gas when its limit is too small for that. The tests state that, for one
-//! entry, a few, the most entries the cap admits, and the most whose targets return more than
+//! entry, a few, the most entries the budget admits, and the most whose targets return more than
 //! `MAX_LOGGED_RETURN_DATA` bytes:
 //! - `blockPrologue()` succeeds and emits `CallFailed` for every entry, with the first
 //!   `MAX_LOGGED_RETURN_DATA` bytes of its return data at most;
@@ -66,7 +66,7 @@ sol! {
         function maxRegistrableGasLimit() external view returns (uint64);
         function transferOwnership(address newOwner) external;
         function acceptOwnership() external;
-        function MAX_BLOCK_PROLOGUE_GAS_CAP() external view returns (uint64);
+        function BLOCK_METADATA_GAS_LIMIT() external view returns (uint64);
         function ENTRY_GAS_RESERVE() external view returns (uint64);
         function PROLOGUE_GAS_RESERVE() external view returns (uint64);
         function MAX_LOGGED_RETURN_DATA() external view returns (uint256);
@@ -95,7 +95,7 @@ const ENTRY_SELECTOR: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
 /// Balance of each test account; ample for the transactions they send.
 const FUNDS: u128 = 1_000_000_000_000_000_000_000;
 /// Gas limit of the transactions that set the chain up, which the registration of the most entries
-/// the cap admits needs.
+/// the budget admits needs.
 const SETUP_GAS_LIMIT: u64 = 2_000_000_000;
 /// Block timestamp the tests run at.
 const TIMESTAMP: u64 = 1_700_000_000;
@@ -224,8 +224,7 @@ fn pack_entry(target: Address, gas_limit: u64) -> U256 {
         | U256::from(gas_limit)
 }
 
-/// A chain right after genesis, with the block prologue gas cap at `MAX_BLOCK_PROLOGUE_GAS_CAP`
-/// and `BlockMeta` owned by [`OWNER`].
+/// A chain right after genesis, with `BlockMeta` owned by [`OWNER`].
 struct Chain {
     evm: TestEvm,
     block_meta: Address,
@@ -257,7 +256,6 @@ impl Chain {
                 foundation_threshold: 1,
                 full_set: true,
                 automation_config: None,
-                block_prologue_gas_cap: DEFAULT_BLOCK_METADATA_GAS_LIMIT,
             })
             .expect("genesis transactions are generated");
         // The map is ordered by deployment rank, which is the order genesis sends them in.
@@ -447,10 +445,10 @@ fn expect_success(result: ExecutionResult) -> Bytes {
 #[derive(Clone, Copy, Debug)]
 enum EntryCount {
     Exactly(u64),
-    /// The most the cap admits, each with a gas limit of at least 1. Their targets run out of gas
+    /// The most the budget admits, each with a gas limit of at least 1. Their targets run out of gas
     /// and return nothing.
     Most,
-    /// The most the cap admits with gas limits at which every target returns more than
+    /// The most the budget admits with gas limits at which every target returns more than
     /// `MAX_LOGGED_RETURN_DATA` bytes.
     MostReturningMoreThanLogged,
 }
@@ -462,7 +460,7 @@ fn least_gas_returning_more_than(max_logged: usize) -> u64 {
         .expect("some gas limit pays for the return data")
 }
 
-/// Under every spec of [`BLOCK_PROLOGUE_GAS_MEASURED_SPECS`], registers entries that fill the cap's
+/// Under every spec of [`BLOCK_PROLOGUE_GAS_MEASURED_SPECS`], registers entries that fill the
 /// budget, runs `blockPrologue()`, and checks the rules in the module documentation.
 #[rstest]
 fn block_prologue_gives_every_entry_its_gas_limit_and_completes(
@@ -485,10 +483,10 @@ fn block_prologue_gives_every_entry_its_gas_limit_and_completes(
 fn run_block_prologue_filling_the_budget(spec: SpecId, count: EntryCount) {
     let mut chain = Chain::after_genesis(spec);
 
-    let cap = chain.view(IBlockMeta::MAX_BLOCK_PROLOGUE_GAS_CAPCall {});
+    let gas_limit = chain.view(IBlockMeta::BLOCK_METADATA_GAS_LIMITCall {});
     assert_eq!(
-        cap, DEFAULT_BLOCK_METADATA_GAS_LIMIT,
-        "BlockMeta's largest cap is the block-metadata transaction's gas limit"
+        gas_limit, DEFAULT_BLOCK_METADATA_GAS_LIMIT,
+        "BlockMeta budgets against the block-metadata transaction's gas limit"
     );
     let entry_reserve = chain.view(IBlockMeta::ENTRY_GAS_RESERVECall {});
     let prologue_reserve = chain.view(IBlockMeta::PROLOGUE_GAS_RESERVECall {});
@@ -497,7 +495,7 @@ fn run_block_prologue_filling_the_budget(spec: SpecId, count: EntryCount) {
 
     // The budget of `BlockMeta.entryGasBudget`, which `maxRegistrableGasLimit` leaves to a first
     // entry after its reserve.
-    let budget = cap * 63 * 63 / (64 * 64) - prologue_reserve;
+    let budget = gas_limit * 63 * 63 / (64 * 64) - prologue_reserve;
     assert_eq!(
         chain.view(IBlockMeta::maxRegistrableGasLimitCall {}),
         budget - entry_reserve

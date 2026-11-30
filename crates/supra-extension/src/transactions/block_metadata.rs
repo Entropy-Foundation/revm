@@ -19,10 +19,9 @@ use primitives::TxKind;
 /// Gas limit of every block-metadata transaction, [`Transaction::gas_limit`] of [`BlockMetadata`]: EIP-7825's
 /// per-transaction gas cap, 2^24.
 ///
-/// `BlockMeta` refuses a block prologue gas cap above it (`BlockMeta.MAX_BLOCK_PROLOGUE_GAS_CAP`), and its
-/// registration checks keep the entries' gas limits and its own cost within the cap, so that `blockPrologue()`
-/// completes within this limit (Entropy-Foundation/smr-moonshot#5339). The genesis config refuses a cap above it as
-/// well (`GenesisTransactionGeneratorConfig::is_valid`).
+/// `BlockMeta`'s registration checks budget against it (`BlockMeta.BLOCK_METADATA_GAS_LIMIT`), keeping the entries'
+/// gas limits and `blockPrologue()`'s own cost within it, so that `blockPrologue()` completes within this limit
+/// (Entropy-Foundation/smr-moonshot#5339).
 pub const DEFAULT_BLOCK_METADATA_GAS_LIMIT: u64 = TX_GAS_LIMIT_CAP;
 
 /// The EVM specs under whose gas schedules `BlockMeta.ENTRY_GAS_RESERVE` and

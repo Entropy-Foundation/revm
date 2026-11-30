@@ -129,7 +129,6 @@ impl Chain {
                 foundation_threshold: 1,
                 full_set: true,
                 automation_config: Some(AutomationRegistryConfigV1::default().into()),
-                block_prologue_gas_cap: 100_000,
             })
             .expect("genesis transactions are generated");
 
