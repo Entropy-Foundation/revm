@@ -5043,6 +5043,7 @@ dependencies = [
 name = "revm-ee-tests"
 version = "43.0.0"
 dependencies = [
+ "alloy-consensus",
  "alloy-primitives",
  "alloy-sol-types",
  "insta",
