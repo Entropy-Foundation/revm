@@ -11,7 +11,7 @@ use std::collections::HashSet;
 /// which tracks automation cycle end and prepares the transaction state for graceful cycle transaction handling.
 /// It is registered to be executed as part of the `BlockMeta::blockPrologue`.
 /// The internal system `BlockMetadata` transaction generated and executed by consensus layer
-/// specifies the gas limit for it to be [`DEFAULT_BLOCK_METADATA_GAS_LIMIT`]. Taking into account the fact the
+/// has the gas limit [`DEFAULT_BLOCK_METADATA_GAS_LIMIT`]. Taking into account the fact the
 /// registered entries are limited with gas-cap in scope of `BlockMeta::blockPrologue`,
 /// the results of the benchmark and need to keep buffer for future entries of the `BlockMeta::blockPrologue`
 /// the limit of 200 tasks is specified.
@@ -72,8 +72,8 @@ use std::collections::HashSet;
 // capacity C (see above); extrapolating the 200-task churn figure linearly (not measured), a
 // capacity of about 1,070 tasks fits BLOCK_METADATA_GAS_LIMIT at that bound.
 // 200 is kept far below that ceiling deliberately, as buffer for other future
-// `BlockMeta::blockPrologue` entries and for the 63/64 forwarding-rule margin
-// applied on top of BLOCK_METADATA_GAS_LIMIT (see `GenesisTransactionGeneratorConfig::is_valid`).
+// `BlockMeta::blockPrologue` entries and for the share of the block prologue gas cap `BlockMeta`'s
+// registration checks keep for the forwarding rule and its own cost (`BlockMeta.maxRegistrableGasLimit`).
 pub const MAX_SUPPORTED_AUTOMATION_TASKS: u16 = 200;
 
 /// Registry capacity the automation registry's record gas figures are measured at, the
@@ -277,7 +277,9 @@ impl GenesisTransactionGeneratorConfig {
         if self.block_prologue_gas_cap == 0 {
             return Err(anyhow::anyhow!("Block prologue gas cap must be positive"));
         }
-        // Cap the block prologue gas cap with [`BLOCK_METADATA_GAS_LIMIT`] of the initial release of SEVM.
+        // `BlockMeta.initialize` refuses a cap above the block-metadata transaction's gas limit too
+        // (`BlockMeta.MAX_BLOCK_PROLOGUE_GAS_CAP`); refusing it here fails the genesis config rather
+        // than its genesis transaction.
         if self.block_prologue_gas_cap > DEFAULT_BLOCK_METADATA_GAS_LIMIT {
             return Err(anyhow::anyhow!("Block prologue gas cap must not exceed the default BlockMetadata GasLimit ({DEFAULT_BLOCK_METADATA_GAS_LIMIT})"));
         }
@@ -549,10 +551,9 @@ mod tests {
     }
 
     #[test]
-    fn block_prologue_gas_cap_at_63_64_boundary_is_accepted() {
-        let upper_bound = (DEFAULT_BLOCK_METADATA_GAS_LIMIT as u128) * 63 / 64;
+    fn block_prologue_gas_cap_at_block_metadata_gas_limit_is_accepted() {
         let config = GenesisTransactionGeneratorConfig {
-            block_prologue_gas_cap: upper_bound as u64,
+            block_prologue_gas_cap: DEFAULT_BLOCK_METADATA_GAS_LIMIT,
             ..valid_genesis_config()
         };
         assert!(config.is_valid().is_ok());
