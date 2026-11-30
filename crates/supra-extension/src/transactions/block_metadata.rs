@@ -12,6 +12,7 @@ use alloy_sol_types::SolCall;
 use context::transaction::{AccessList, SignedAuthorization};
 use context::TransactionType;
 use primitives::eip7825::TX_GAS_LIMIT_CAP;
+use primitives::hardfork::SpecId;
 use primitives::supra_constants::VM_SIGNER;
 use primitives::TxKind;
 
@@ -23,6 +24,16 @@ use primitives::TxKind;
 /// completes within this limit (Entropy-Foundation/smr-moonshot#5339). The genesis config refuses a cap above it as
 /// well (`GenesisTransactionGeneratorConfig::is_valid`).
 pub const DEFAULT_BLOCK_METADATA_GAS_LIMIT: u64 = TX_GAS_LIMIT_CAP;
+
+/// The EVM specs under whose gas schedules `BlockMeta.ENTRY_GAS_RESERVE` and
+/// `BlockMeta.PROLOGUE_GAS_RESERVE` were measured, and which `crates/ee-tests/src/block_prologue_gas.rs`
+/// runs `blockPrologue()` under. The reserves bound `blockPrologue()`'s own gas only under these
+/// specs (Entropy-Foundation/smr-moonshot#5339).
+///
+/// Adding a spec to this list is re-measuring under it: run that test with the spec added, and
+/// raise the reserves in `BlockMeta` if its figures no longer fit them. smr-moonshot checks that
+/// every spec its on-chain spec codes admit is on this list.
+pub const BLOCK_PROLOGUE_GAS_MEASURED_SPECS: &[SpecId] = &[SpecId::PRAGUE, SpecId::OSAKA];
 
 /// EVM system transaction generated based on the block sent for execution.
 /// Will trigger `BlockMeta::block_prologue` supra-evm SC API execution to meet

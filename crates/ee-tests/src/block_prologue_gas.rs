@@ -5,7 +5,7 @@
 //! block-metadata transaction: a `BlockMetadata` built by [`BlockMetadataBuilder`], whose gas limit
 //! is [`DEFAULT_BLOCK_METADATA_GAS_LIMIT`], executed in `ExecutionMode::System` through
 //! `Handler::validate_caller` and then `Handler::run_system_call`, with the mainnet instruction set
-//! of each EVM spec the node runs. In release-profile builds the contract is the shipped genesis
+//! of each spec of [`BLOCK_PROLOGUE_GAS_MEASURED_SPECS`]. In release-profile builds the contract is the shipped genesis
 //! bytecode: `supra_contracts` is compiled with the `production` Foundry profile only when Cargo's
 //! profile is release.
 //!
@@ -51,7 +51,9 @@ use supra_extension::{
         configs::GenesisTransactionGeneratorConfig, generator::GenesisTransactionGenerator,
         transaction::GenesisTransactionTags,
     },
-    transactions::block_metadata::{BlockMetadataBuilder, DEFAULT_BLOCK_METADATA_GAS_LIMIT},
+    transactions::block_metadata::{
+        BlockMetadataBuilder, BLOCK_PROLOGUE_GAS_MEASURED_SPECS, DEFAULT_BLOCK_METADATA_GAS_LIMIT,
+    },
 };
 
 sol! {
@@ -460,11 +462,10 @@ fn least_gas_returning_more_than(max_logged: usize) -> u64 {
         .expect("some gas limit pays for the return data")
 }
 
-/// Registers entries that fill the cap's budget, runs `blockPrologue()`, and checks the rules in
-/// the module documentation.
+/// Under every spec of [`BLOCK_PROLOGUE_GAS_MEASURED_SPECS`], registers entries that fill the cap's
+/// budget, runs `blockPrologue()`, and checks the rules in the module documentation.
 #[rstest]
 fn block_prologue_gives_every_entry_its_gas_limit_and_completes(
-    #[values(SpecId::PRAGUE, SpecId::OSAKA)] spec: SpecId,
     #[values(
         EntryCount::Exactly(1),
         EntryCount::Exactly(2),
@@ -474,6 +475,14 @@ fn block_prologue_gives_every_entry_its_gas_limit_and_completes(
     )]
     count: EntryCount,
 ) {
+    assert!(!BLOCK_PROLOGUE_GAS_MEASURED_SPECS.is_empty());
+    for &spec in BLOCK_PROLOGUE_GAS_MEASURED_SPECS {
+        run_block_prologue_filling_the_budget(spec, count);
+    }
+}
+
+/// Runs one case of [`block_prologue_gives_every_entry_its_gas_limit_and_completes`] under `spec`.
+fn run_block_prologue_filling_the_budget(spec: SpecId, count: EntryCount) {
     let mut chain = Chain::after_genesis(spec);
 
     let cap = chain.view(IBlockMeta::MAX_BLOCK_PROLOGUE_GAS_CAPCall {});
