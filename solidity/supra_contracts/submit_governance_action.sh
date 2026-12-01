@@ -20,8 +20,13 @@ set -euo pipefail
 # error) leaves the action pending in the wallet. Running the script again would submit a second,
 # identical action. Instead, set GOV_TXN_INDEX and GOV_TXN_CONTENT_HASH to the values the first run
 # printed ("Confirming transaction <index> (content hash <hash>)") and run it again with the same
-# action: it skips the submission, checks that the wallet holds that action at that index, and
-# continues with the confirmations and the execution.
+# action and the same per-action variables. It skips the submission and recomputes the content
+# hash of the action named on the command line from those variables (`digest()` in
+# script/GovActions.s.sol). It continues with the confirmations and the execution only if that
+# hash, GOV_TXN_CONTENT_HASH and the hash the wallet stores at GOV_TXN_INDEX are all the same, so a
+# GOV_TXN_INDEX/GOV_TXN_CONTENT_HASH pair left over from another action is refused.
+#
+# Runs under bash 3.2 (macOS's /bin/bash) as well as later versions.
 #
 # Environment, exported or written to a `.env` file next to this script. A variable that is
 # already set in the environment takes precedence over the same name in `.env`, so a leftover
@@ -49,7 +54,8 @@ set -euo pipefail
 # Every signing owner needs an EVM balance to pay for its transaction. Genesis credits none, so
 # fund the owners first (see README.md, "Post-genesis governance actions").
 
-THIS_DIR=$(dirname "$(realpath "${0}")")
+# cd and pwd rather than realpath, which macOS ships only from version 13.
+THIS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 GOV_ACTIONS="${THIS_DIR}/script/GovActions.s.sol"
 
 function usage() {
@@ -65,24 +71,20 @@ case "${action}" in
     *) usage ;;
 esac
 
-# Reads NAME=value lines from `.env`, skipping names the environment already sets. Parsed rather
-# than sourced, so the file cannot run commands. Exported so the forge scripts, which are separate
-# processes, see the values.
-function load_dotenv() {
-    local file=$1 line name value
-    while IFS= read -r line || [ -n "${line}" ]; do
-        [[ "${line}" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
-        name=${BASH_REMATCH[2]}
-        value=${BASH_REMATCH[3]}
-        if [ -n "${!name+set}" ]; then
-            echo "Using ${name} from the environment, not from ${file}"
-            continue
-        fi
-        if [[ "${value}" =~ ^\"(.*)\"$ || "${value}" =~ ^\'(.*)\'$ ]]; then
-            value=${BASH_REMATCH[1]}
-        fi
-        export "${name}=${value}"
-    done < "${file}"
+# load_dotenv: reads `.env` as data, never as shell code; see script/dotenv.sh.
+# shellcheck source=script/dotenv.sh
+source "${THIS_DIR}/script/dotenv.sh"
+
+# Lowercase form of $1, for comparing hex strings. `tr` rather than `${var,,}`, which bash 3.2 does
+# not support.
+function lowercase() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+# The first `TxnContentHash: 0x...` value in the forge output on stdin, or nothing. The action
+# scripts print the content hash on such a line (GovSubmitAction.logContentHash).
+function read_content_hash() {
+    { grep -o "TxnContentHash: 0x[0-9a-fA-F]*" || true; } | head -1 | cut -d " " -f2
 }
 
 if [ -f "${THIS_DIR}/.env" ]; then
@@ -177,8 +179,28 @@ if [ "${resume}" = true ]; then
         echo "(never submitted, already executed, or expired)." >&2
         exit 1
     fi
-    if [ "${stored_hash,,}" != "${GOV_TXN_CONTENT_HASH,,}" ]; then
+    if [ "$(lowercase "${stored_hash}")" != "$(lowercase "${GOV_TXN_CONTENT_HASH}")" ]; then
         echo "Transaction ${GOV_TXN_INDEX} has content hash ${stored_hash}, not ${GOV_TXN_CONTENT_HASH}" >&2
+        exit 1
+    fi
+    # The content hash of the action named on the command line, from this run's inputs. Nothing
+    # is signed or broadcast: digest() only hashes the call the action would submit.
+    if ! digest_output=$(forge script "${GOV_ACTIONS}:${action}" --sig "digest()" --root "${THIS_DIR}" \
+            "${rpc_arg[@]}"); then
+        echo "${digest_output}"
+        echo "Could not compute the content hash of ${action}; nothing was confirmed or executed." >&2
+        exit 1
+    fi
+    action_hash=$(read_content_hash <<< "${digest_output}")
+    if [ -z "${action_hash}" ]; then
+        echo "${digest_output}"
+        echo "Could not read the content hash of ${action} from the script output;" >&2
+        echo "refusing to resume an unknown transaction." >&2
+        exit 1
+    fi
+    if [ "$(lowercase "${action_hash}")" != "$(lowercase "${stored_hash}")" ]; then
+        echo "Transaction ${GOV_TXN_INDEX} (content hash ${stored_hash}) is not ${action} with the" >&2
+        echo "current inputs (content hash ${action_hash}); nothing was confirmed or executed." >&2
         exit 1
     fi
     echo "Resuming pending transaction ${GOV_TXN_INDEX}; not submitting ${action} again"
@@ -206,7 +228,7 @@ else
     # The digest of the action this run itself submitted, computed by the script from its own inputs
     # before broadcasting, so scraping it from stdout cannot pick up someone else's submission. The
     # first match is taken in case the output repeats the line.
-    GOV_TXN_CONTENT_HASH=$(grep -o "TxnContentHash: 0x[0-9a-fA-F]*" <<< "${result}" | head -1 | cut -d " " -f2 || true)
+    GOV_TXN_CONTENT_HASH=$(read_content_hash <<< "${result}")
     if [ -z "${GOV_TXN_CONTENT_HASH}" ]; then
         echo "Could not read the submitted action's content hash from the script output;" >&2
         echo "refusing to confirm an unknown transaction." >&2

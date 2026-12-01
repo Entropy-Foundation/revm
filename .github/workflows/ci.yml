@@ -144,6 +144,11 @@ jobs:
       - name: Run forge tests
         working-directory: ./solidity/supra_contracts
         run: forge test
+      # deploy_automation_registry.sh, submit_governance_action.sh and script/dotenv.sh, against
+      # stub forge and cast; see the test script's header.
+      - name: Run operator script tests
+        working-directory: ./solidity/supra_contracts
+        run: ./test/shell/operator_scripts_test.sh
       - name: Run Deployed Bytecode Size Checks (Default Profile)
         working-directory: ./solidity/supra_contracts
         run: forge build --sizes

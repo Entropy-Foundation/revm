@@ -44,8 +44,10 @@ forge test
 ### Deploying the automation registry on a chain without it
 
 `deploy_automation_registry.sh` deploys `WrappedSupra` and the automation registry `Diamond` with
-`script/DeployWrappedSupra.s.sol` and `script/DeployDiamond.s.sol`, reading `RPC_URL`,
-`PRIVATE_KEY` and the registry's initial parameters from `.env`. `script/DeployBlockMeta.s.sol`
+`script/DeployWrappedSupra.s.sol` and `script/DeployDiamond.s.sol`, for local testing. It reads
+`RPC_URL`, the deployer's Foundry keystore account (`ETH_KEYSTORE_ACCOUNT`, with the password file
+`ETH_PASSWORD`) and the registry's initial parameters from the environment or `.env`;
+`./deploy_automation_registry.sh --help` lists them and shows an example against anvil. `script/DeployBlockMeta.s.sol`
 and `script/DeployMultisig.s.sol` deploy the other two system contracts the same way. A Supra
 chain does not need any of these: genesis deploys all of them.
 

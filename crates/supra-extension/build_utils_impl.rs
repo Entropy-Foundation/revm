@@ -45,62 +45,115 @@ impl CompileConfig {
     }
 }
 
-/// `FOUNDRY_*`/`DAPP_*` environment variables that Foundry reads and that can change
-/// compiled bytecode. Watched here (via `cargo:rerun-if-env-changed`) even for the
-/// ones this build script manages itself, so the build cache still invalidates when
-/// they change.
-const FOUNDRY_WATCHED_ENV_VARS: &[&str] = &[
-    "FOUNDRY_PROFILE",
-    "FOUNDRY_CONFIG",
-    "FOUNDRY_SRC",
-    "FOUNDRY_OUT",
-    "FOUNDRY_LIBS",
-    "FOUNDRY_REMAPPINGS",
-    "FOUNDRY_OPTIMIZER",
-    "FOUNDRY_OPTIMIZER_RUNS",
-    "FOUNDRY_VIA_IR",
-    "FOUNDRY_BYTECODE_HASH",
-    "FOUNDRY_CBOR_METADATA",
-    "FOUNDRY_EVM_VERSION",
-    "FOUNDRY_SOLC_VERSION",
-    "FOUNDRY_SOLC",
-    "DAPP_SRC",
-    "DAPP_LIBS",
-    "DAPP_REMAPPINGS",
-];
+/// Prefixes of the environment variables foundry-config merges over `foundry.toml`
+/// (`Config::to_figment`: `DAPP_*`, `DAPP_TEST_*`, the `DAPP_BUILD_*` compatibility
+/// variables and `FOUNDRY_*`, `FOUNDRY_CONFIG` included). Any of them can change the
+/// compiled bytecode, so the embedded bytecode is compiled with none of them set.
+const FOUNDRY_ENV_PREFIXES: &[&str] = &["FOUNDRY_", "DAPP_"];
 
-/// Guard against ambient `FOUNDRY_WATCHED_ENV_VARS` silently changing compiled
-/// Solidity bytecode. Foundry merges any such variable over `foundry.toml`
-/// (last-wins).
+/// The Foundry profile variable. `select_foundry_profile` always sets it from Cargo's build
+/// profile, so its value on entry never reaches the compiler.
+const FOUNDRY_PROFILE_VAR: &str = "FOUNDRY_PROFILE";
+
+/// `FOUNDRY_*` variables kept in the environment whatever the caller allows, because they cannot
+/// change the compiled bytecode. `FOUNDRY_OFFLINE` only decides whether a missing solc may be
+/// installed (`Config::offline`); the solc version itself comes from foundry.toml.
+const BYTECODE_NEUTRAL_ENV_VARS: &[&str] = &["FOUNDRY_OFFLINE"];
+
+/// The variables in `allowed_env` this build re-runs for, via `cargo:rerun-if-env-changed`:
+/// the allowed variables are the only `FOUNDRY_*`/`DAPP_*` variables that reach the compiler,
+/// so a change to one of them can change the compiled bytecode. Every other such variable is
+/// removed by `isolate_foundry_env` before compiling and cannot change it, so re-running for
+/// it would rebuild for nothing. `FOUNDRY_PROFILE_VAR` is left out for the same reason, and the
+/// `BYTECODE_NEUTRAL_ENV_VARS` because they cannot change the bytecode.
+fn watched_env_vars<'a>(allowed_env: &[&'a str]) -> Vec<&'a str> {
+    allowed_env
+        .iter()
+        .copied()
+        .filter(|name| *name != FOUNDRY_PROFILE_VAR && !BYTECODE_NEUTRAL_ENV_VARS.contains(name))
+        .collect()
+}
+
+/// Names in `names` that foundry-config would read (a prefix in `FOUNDRY_ENV_PREFIXES`)
+/// and that are not in `allowed_env`, sorted.
+fn ambient_foundry_vars<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    allowed_env: &[&str],
+) -> Vec<String> {
+    let mut ambient: Vec<String> = names
+        .into_iter()
+        .filter(|name| {
+            FOUNDRY_ENV_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        })
+        .filter(|name| !allowed_env.contains(name))
+        .map(str::to_owned)
+        .collect();
+    ambient.sort_unstable();
+    ambient
+}
+
+/// Removes from this process's environment every `FOUNDRY_*`/`DAPP_*` variable not
+/// listed in `allowed_env`, so that the Solidity project compiles with its own
+/// `foundry.toml` and nothing else (Entropy-Foundation/smr-moonshot#4923). The embedded
+/// bytecode decides every CREATE2 genesis contract address derived from it, so it must not
+/// depend on the environment of the machine that builds it. Each removed variable is
+/// reported with `cargo:warning`. A caller that sets one of these variables on purpose
+/// passes its name in `allowed_env`.
 ///
-/// Emits `cargo:rerun-if-env-changed` for each variable in `FOUNDRY_WATCHED_ENV_VARS`,
-/// then fails the build if any of them is set and isn't listed in `allowed_env`. A
-/// caller that deliberately sets one of these variables itself (to select a Foundry
-/// profile, for instance) must pass its name there rather than have it silently
-/// excluded here. Other `FOUNDRY_*`/`DAPP_*` variables Foundry reads are not checked,
-/// so this only rejects variables actually in the list above.
-fn guard_ambient_foundry_env(allowed_env: &[&str]) -> Result<()> {
-    for var in FOUNDRY_WATCHED_ENV_VARS {
+/// Also emits `cargo:rerun-if-env-changed` for each variable `watched_env_vars` returns.
+fn isolate_foundry_env(allowed_env: &[&str]) {
+    for var in watched_env_vars(allowed_env) {
         println!("cargo:rerun-if-env-changed={var}");
     }
-    println!("cargo:rerun-if-env-changed=PROFILE");
 
-    let offending: Vec<String> = std::env::vars()
-        .map(|(key, _)| key)
-        .filter(|key| FOUNDRY_WATCHED_ENV_VARS.contains(&key.as_str()))
-        .filter(|key| !allowed_env.contains(&key.as_str()))
+    let names: Vec<String> = std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
         .collect();
+    for var in ambient_foundry_vars(names.iter().map(String::as_str), allowed_env) {
+        println!(
+            "cargo:warning=Ignoring {var}: the embedded Solidity bytecode is compiled from \
+             foundry.toml alone, not from the environment"
+        );
+        std::env::remove_var(&var);
+    }
+}
 
-    if !offending.is_empty() {
+/// Loads the foundry-config of the project rooted at `root` from the project's own
+/// `foundry.toml`, without the global `~/.foundry/foundry.toml`: the same reason as
+/// `isolate_foundry_env`. foundry-config finds the global file through the home directory
+/// (`Config::foundry_dir_toml`), which on Linux and macOS is `$HOME`, so `HOME` is pointed
+/// at an empty directory for the duration of the load and restored before this returns.
+/// Compilation runs after the restore, so the compiler is found in the usual place.
+///
+/// Changes `HOME` for the whole process while it runs; a build script is single-threaded.
+fn load_project_config(root: &Path) -> Result<Config> {
+    let empty_home = std::env::temp_dir().join(format!(
+        "supra-foundry-config-home-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&empty_home)?;
+    if std::fs::read_dir(&empty_home)?.next().is_some() {
         return Err(anyhow::anyhow!(
-            "Ambient environment variable(s) {} would silently change the compiled \
-             Solidity bytecode embedded into this binary, and therefore every \
-             CREATE2 genesis contract address derived from it. Unset them before \
-             building.",
-            offending.join(", ")
+            "{} must be empty to stand in for the home directory while the Foundry \
+             configuration is loaded",
+            empty_home.display()
         ));
     }
-    Ok(())
+
+    let home = std::env::var_os("HOME");
+    std::env::set_var("HOME", &empty_home);
+    let loaded = Config::load_with_root(root);
+    match home {
+        Some(home) => std::env::set_var("HOME", home),
+        None => std::env::remove_var("HOME"),
+    }
+    // Best effort: the directory is empty, and a leftover one is reused by nothing but a
+    // process with the same id, after the emptiness check above.
+    let _ = std::fs::remove_dir(&empty_home);
+
+    Ok(loaded?.sanitized())
 }
 
 /// Explicitly select the Foundry profile to compile with, based on Cargo's own build
@@ -112,29 +165,55 @@ fn select_foundry_profile() {
         Ok("release") => "production",
         _ => "default",
     };
-    std::env::set_var("FOUNDRY_PROFILE", profile);
+    std::env::set_var(FOUNDRY_PROFILE_VAR, profile);
+}
+
+/// The configuration files of the foundry project rooted at `root` that this build re-runs
+/// for: `foundry.toml`, and `remappings.txt` when it exists.
+///
+/// `remappings.txt` is watched only when it exists because Cargo treats a watched path that
+/// does not exist as changed on every build, which would re-run the build script and rebuild
+/// every dependent crate each time. A `remappings.txt` added later is picked up by the next
+/// re-run for another reason (a source, a library or `foundry.toml` changing), or after
+/// `cargo clean -p revm-supra-extension`; run that after adding one.
+fn watched_config_files(root: &Path) -> Vec<PathBuf> {
+    let mut files = vec![root.join("foundry.toml")];
+    let remappings = root.join("remappings.txt");
+    if remappings.exists() {
+        files.push(remappings);
+    }
+    files
 }
 
 /// Compile all Solidity contracts in the foundry project rooted at `path`.
 ///
 /// Emits `cargo:rerun-if-changed` for every Solidity source file discovered by the
-/// project, for the project's `lib/` directories and `foundry.toml`/`remappings.txt`,
+/// project, for the project's `lib/` directories and its configuration files
+/// (`watched_config_files`),
 /// and sets `cargo:rustc-env=COMPILED_CONTRACTS_DIR` to the artifacts directory so
 /// downstream code can locate the compiled output.
 ///
-/// Fails the build if a variable in `FOUNDRY_WATCHED_ENV_VARS` is set and isn't in
-/// `allowed_env` — see `guard_ambient_foundry_env`. The Foundry profile used is always
-/// `FOUNDRY_PROFILE`, selected by `select_foundry_profile`, so callers never need to
-/// (and must not) allowlist `FOUNDRY_PROFILE` themselves.
+/// Compiles from the project's `foundry.toml` alone: every `FOUNDRY_*`/`DAPP_*` variable
+/// not in `allowed_env` is removed from the environment first (`isolate_foundry_env`), and
+/// the global `~/.foundry/foundry.toml` is not read (`load_project_config`). The Foundry
+/// profile used is always `FOUNDRY_PROFILE`, selected by `select_foundry_profile`, so
+/// callers never need to (and must not) allowlist `FOUNDRY_PROFILE` themselves.
+/// `BYTECODE_NEUTRAL_ENV_VARS` are always kept.
+///
+/// Changes process-wide state: it removes those variables from the environment for good, and
+/// points `HOME` elsewhere while the configuration loads (`load_project_config`). Call it only
+/// where no other thread reads the environment at the same time, such as a build script, or a
+/// test binary that runs it from a single test.
 ///
 /// Returns the path to the compiled artifacts directory.
 pub fn compile_contracts(path: &impl AsRef<Path>, allowed_env: &[&str]) -> Result<PathBuf> {
-    let mut allowed = vec!["FOUNDRY_PROFILE"];
+    let mut allowed = vec![FOUNDRY_PROFILE_VAR];
+    allowed.extend_from_slice(BYTECODE_NEUTRAL_ENV_VARS);
     allowed.extend_from_slice(allowed_env);
-    guard_ambient_foundry_env(&allowed)?;
+    isolate_foundry_env(&allowed);
     select_foundry_profile();
 
-    let foundry_config = Config::load_with_root(path.as_ref())?.sanitized();
+    let foundry_config = load_project_config(path.as_ref())?;
     let _ = foundry_config.install_lib_dir();
     let project = foundry_config.project()?;
 
@@ -155,16 +234,9 @@ pub fn compile_contracts(path: &impl AsRef<Path>, allowed_env: &[&str]) -> Resul
     for library in &project.paths.libraries {
         println!("cargo:rerun-if-changed={}", library.display());
     }
-    println!(
-        "cargo:rerun-if-changed={}",
-        project.paths.root.join("foundry.toml").display()
-    );
-    // Cargo accepts a rerun-if-changed path that doesn't exist yet and treats its
-    // later appearance as a change, so this is unconditional.
-    println!(
-        "cargo:rerun-if-changed={}",
-        project.paths.root.join("remappings.txt").display()
-    );
+    for config_file in watched_config_files(&project.paths.root) {
+        println!("cargo:rerun-if-changed={}", config_file.display());
+    }
 
     let artifacts_dir = project.paths.artifacts.clone();
     println!(
@@ -283,6 +355,9 @@ pub fn load_contracts_bytecode(
 /// leaves a truncated artifact that every later build on that machine would read, and a
 /// build script cannot be re-run by hand to clear it.
 ///
+/// Changes the process environment as `compile_contracts` does; the same restriction on
+/// concurrent threads applies.
+///
 /// Returns the path to the compiled artifacts directory.
 pub fn compile_and_load_contracts(
     path: &impl AsRef<Path>,
@@ -322,12 +397,11 @@ pub fn compile_and_load_contracts(
 /// Delete the compiled artifacts and the compiler cache of the Solidity project rooted
 /// at `path`, so that the next compilation rebuilds every source from scratch.
 ///
-/// Does not re-run `guard_ambient_foundry_env`/`select_foundry_profile`: this is only
-/// called from `compile_and_load_contracts`'s retry path, immediately before another
-/// `compile_contracts` call that already does both, and `FOUNDRY_PROFILE` set by the
-/// first `compile_contracts` call persists in the process for this one to see.
+/// Does not re-run `isolate_foundry_env`/`select_foundry_profile`: this is only called
+/// from `compile_and_load_contracts`'s retry path, after a `compile_contracts` call that
+/// already did both, and the environment that call left is still this process's.
 fn discard_compiled_output(path: &impl AsRef<Path>) -> Result<()> {
-    let foundry_config = Config::load_with_root(path.as_ref())?.sanitized();
+    let foundry_config = load_project_config(path.as_ref())?;
     let project = foundry_config.project()?;
     project.cleanup()?;
     Ok(())
