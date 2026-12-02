@@ -94,7 +94,9 @@ funding, is in smr-moonshot `docs/operations/evm-automation-bring-up-runbook.md`
 Exported, or written to a `.env` file in this directory (git ignores it). A variable already set in
 the environment takes precedence over the same name in `.env`, and the driver says when it does, so
 a leftover `.env` cannot redirect an explicitly configured run. `.env` lines are `NAME=value`, read
-literally, without shell expansion.
+literally, without shell expansion. Only the variables in the table below are read from `.env`; the
+driver ignores any other name there and says so. `GOV_TXN_INDEX` and `GOV_TXN_CONTENT_HASH`, which
+resume a pending action, are read from the environment only.
 
 | Variable | Used by | Value |
 |---|---|---|

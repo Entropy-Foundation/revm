@@ -52,13 +52,27 @@ impl CompileConfig {
 const FOUNDRY_ENV_PREFIXES: &[&str] = &["FOUNDRY_", "DAPP_"];
 
 /// The Foundry profile variable. `select_foundry_profile` always sets it from Cargo's build
-/// profile, so its value on entry never reaches the compiler.
+/// profile, so its value on entry never reaches the compiler: `isolate_foundry_env` removes it,
+/// and every variant of its name, even when a caller allows it.
 const FOUNDRY_PROFILE_VAR: &str = "FOUNDRY_PROFILE";
 
 /// `FOUNDRY_*` variables kept in the environment whatever the caller allows, because they cannot
 /// change the compiled bytecode. `FOUNDRY_OFFLINE` only decides whether a missing solc may be
 /// installed (`Config::offline`); the solc version itself comes from foundry.toml.
 const BYTECODE_NEUTRAL_ENV_VARS: &[&str] = &["FOUNDRY_OFFLINE"];
+
+/// The form in which foundry-config matches an environment variable name: figment's `Env`
+/// trims the name and compares it ignoring ASCII case (`Env::iter`, `UncasedStr`), and so does
+/// `Profile::from_env` for `FOUNDRY_PROFILE`. Every comparison here goes through this, so that
+/// `foundry_optimizer` or ` FOUNDRY_OPTIMIZER` is treated exactly as `FOUNDRY_OPTIMIZER` is.
+fn foundry_env_key(name: &str) -> String {
+    name.trim().to_ascii_uppercase()
+}
+
+/// Whether `a` and `b` name the same variable for foundry-config (`foundry_env_key`).
+fn same_foundry_env_key(a: &str, b: &str) -> bool {
+    foundry_env_key(a) == foundry_env_key(b)
+}
 
 /// The variables in `allowed_env` this build re-runs for, via `cargo:rerun-if-env-changed`:
 /// the allowed variables are the only `FOUNDRY_*`/`DAPP_*` variables that reach the compiler,
@@ -70,37 +84,40 @@ fn watched_env_vars<'a>(allowed_env: &[&'a str]) -> Vec<&'a str> {
     allowed_env
         .iter()
         .copied()
-        .filter(|name| *name != FOUNDRY_PROFILE_VAR && !BYTECODE_NEUTRAL_ENV_VARS.contains(name))
+        .filter(|name| {
+            !same_foundry_env_key(name, FOUNDRY_PROFILE_VAR)
+                && !BYTECODE_NEUTRAL_ENV_VARS
+                    .iter()
+                    .any(|neutral| same_foundry_env_key(name, neutral))
+        })
         .collect()
 }
 
-/// Names in `names` that foundry-config would read (a prefix in `FOUNDRY_ENV_PREFIXES`)
-/// and that are not in `allowed_env`, sorted.
-fn ambient_foundry_vars<'a>(
-    names: impl IntoIterator<Item = &'a str>,
-    allowed_env: &[&str],
-) -> Vec<String> {
-    let mut ambient: Vec<String> = names
-        .into_iter()
-        .filter(|name| {
-            FOUNDRY_ENV_PREFIXES
-                .iter()
-                .any(|prefix| name.starts_with(prefix))
-        })
-        .filter(|name| !allowed_env.contains(name))
-        .map(str::to_owned)
-        .collect();
-    ambient.sort_unstable();
-    ambient
+/// Whether foundry-config would read the variable `name` (a prefix in `FOUNDRY_ENV_PREFIXES`,
+/// matched as foundry-config matches it) and `isolate_foundry_env` removes it: it is not in
+/// `allowed_env`, or it is a variant of `FOUNDRY_PROFILE_VAR`, which is never kept.
+fn is_ambient_foundry_var(name: &str, allowed_env: &[&str]) -> bool {
+    let key = foundry_env_key(name);
+    if !FOUNDRY_ENV_PREFIXES
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+    {
+        return false;
+    }
+    key == FOUNDRY_PROFILE_VAR
+        || !allowed_env
+            .iter()
+            .any(|allowed| foundry_env_key(allowed) == key)
 }
 
 /// Removes from this process's environment every `FOUNDRY_*`/`DAPP_*` variable not
 /// listed in `allowed_env`, so that the Solidity project compiles with its own
 /// `foundry.toml` and nothing else (Entropy-Foundation/smr-moonshot#4923). The embedded
 /// bytecode decides every CREATE2 genesis contract address derived from it, so it must not
-/// depend on the environment of the machine that builds it. Each removed variable is
-/// reported with `cargo:warning`. A caller that sets one of these variables on purpose
-/// passes its name in `allowed_env`.
+/// depend on the environment of the machine that builds it. Names are matched as
+/// foundry-config matches them (`foundry_env_key`), and every variant of `FOUNDRY_PROFILE` is
+/// removed. Each removed variable is reported with `cargo:warning`. A caller that sets one of
+/// these variables on purpose passes its name in `allowed_env`.
 ///
 /// Also emits `cargo:rerun-if-env-changed` for each variable `watched_env_vars` returns.
 fn isolate_foundry_env(allowed_env: &[&str]) {
@@ -108,39 +125,81 @@ fn isolate_foundry_env(allowed_env: &[&str]) {
         println!("cargo:rerun-if-env-changed={var}");
     }
 
-    let names: Vec<String> = std::env::vars_os()
-        .filter_map(|(name, _)| name.into_string().ok())
+    // A name that is not valid UTF-8 is matched in its lossy form, as figment reads it, and
+    // removed by its original bytes.
+    let mut ambient: Vec<(String, std::ffi::OsString)> = std::env::vars_os()
+        .map(|(name, _)| (name.to_string_lossy().into_owned(), name))
+        .filter(|(lossy, _)| is_ambient_foundry_var(lossy, allowed_env))
         .collect();
-    for var in ambient_foundry_vars(names.iter().map(String::as_str), allowed_env) {
+    ambient.sort_unstable();
+    for (lossy, name) in ambient {
         println!(
-            "cargo:warning=Ignoring {var}: the embedded Solidity bytecode is compiled from \
+            "cargo:warning=Ignoring {lossy:?}: the embedded Solidity bytecode is compiled from \
              foundry.toml alone, not from the environment"
         );
-        std::env::remove_var(&var);
+        std::env::remove_var(&name);
     }
+}
+
+/// Creates a new, empty directory under `parent` that only this user can access (mode 0700 on
+/// Unix), with a name no other process can predict, and returns its path. `create_dir` fails on
+/// an existing path, so a directory that already exists, whoever made it, is never used; another
+/// name is tried instead.
+fn create_private_dir(parent: &Path, prefix: &str) -> Result<PathBuf> {
+    use std::hash::{BuildHasher, Hasher};
+
+    const ATTEMPTS: usize = 16;
+    for _ in 0..ATTEMPTS {
+        // `RandomState` keys are seeded from the operating system's random source, so the
+        // suffix cannot be guessed ahead of time by another user.
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u32(std::process::id());
+        hasher.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos()),
+        );
+        let path = parent.join(format!("{prefix}-{:016x}", hasher.finish()));
+
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(anyhow::anyhow!(
+                    "cannot create a private directory under {}: {error}",
+                    parent.display()
+                ))
+            }
+        }
+    }
+    Err(anyhow::anyhow!(
+        "cannot create a private directory under {}: {ATTEMPTS} names were already taken",
+        parent.display()
+    ))
 }
 
 /// Loads the foundry-config of the project rooted at `root` from the project's own
 /// `foundry.toml`, without the global `~/.foundry/foundry.toml`: the same reason as
 /// `isolate_foundry_env`. foundry-config finds the global file through the home directory
 /// (`Config::foundry_dir_toml`), which on Linux and macOS is `$HOME`, so `HOME` is pointed
-/// at an empty directory for the duration of the load and restored before this returns.
-/// Compilation runs after the restore, so the compiler is found in the usual place.
+/// at a new, empty, private directory (`create_private_dir`) for the duration of the load and
+/// restored before this returns. The directory is made under `OUT_DIR` when it is set (in a
+/// build script), and under the system temporary directory otherwise. Compilation runs after
+/// the restore, so the compiler is found in the usual place.
 ///
-/// Changes `HOME` for the whole process while it runs; a build script is single-threaded.
+/// Changes `HOME` for the whole process while it runs, so no other thread may read the
+/// environment while the configuration loads. On the retry path of `compile_and_load_contracts`
+/// the compiler's thread pool already exists, but it is idle then: the first compilation has
+/// returned and the second has not started.
 fn load_project_config(root: &Path) -> Result<Config> {
-    let empty_home = std::env::temp_dir().join(format!(
-        "supra-foundry-config-home-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&empty_home)?;
-    if std::fs::read_dir(&empty_home)?.next().is_some() {
-        return Err(anyhow::anyhow!(
-            "{} must be empty to stand in for the home directory while the Foundry \
-             configuration is loaded",
-            empty_home.display()
-        ));
-    }
+    let parent = std::env::var_os("OUT_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+    let empty_home = create_private_dir(&parent, "supra-foundry-config-home")?;
 
     let home = std::env::var_os("HOME");
     std::env::set_var("HOME", &empty_home);
@@ -149,8 +208,7 @@ fn load_project_config(root: &Path) -> Result<Config> {
         Some(home) => std::env::set_var("HOME", home),
         None => std::env::remove_var("HOME"),
     }
-    // Best effort: the directory is empty, and a leftover one is reused by nothing but a
-    // process with the same id, after the emptiness check above.
+    // Best effort: the directory is empty, private and named for this load only.
     let _ = std::fs::remove_dir(&empty_home);
 
     Ok(loaded?.sanitized())
@@ -196,8 +254,8 @@ fn watched_config_files(root: &Path) -> Vec<PathBuf> {
 /// Compiles from the project's `foundry.toml` alone: every `FOUNDRY_*`/`DAPP_*` variable
 /// not in `allowed_env` is removed from the environment first (`isolate_foundry_env`), and
 /// the global `~/.foundry/foundry.toml` is not read (`load_project_config`). The Foundry
-/// profile used is always `FOUNDRY_PROFILE`, selected by `select_foundry_profile`, so
-/// callers never need to (and must not) allowlist `FOUNDRY_PROFILE` themselves.
+/// profile used is always `FOUNDRY_PROFILE`, selected by `select_foundry_profile`; an allowed
+/// `FOUNDRY_PROFILE`, or a variant of its name, is removed all the same.
 /// `BYTECODE_NEUTRAL_ENV_VARS` are always kept.
 ///
 /// Changes process-wide state: it removes those variables from the environment for good, and
@@ -207,8 +265,7 @@ fn watched_config_files(root: &Path) -> Vec<PathBuf> {
 ///
 /// Returns the path to the compiled artifacts directory.
 pub fn compile_contracts(path: &impl AsRef<Path>, allowed_env: &[&str]) -> Result<PathBuf> {
-    let mut allowed = vec![FOUNDRY_PROFILE_VAR];
-    allowed.extend_from_slice(BYTECODE_NEUTRAL_ENV_VARS);
+    let mut allowed = BYTECODE_NEUTRAL_ENV_VARS.to_vec();
     allowed.extend_from_slice(allowed_env);
     isolate_foundry_env(&allowed);
     select_foundry_profile();

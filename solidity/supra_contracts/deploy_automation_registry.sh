@@ -23,13 +23,15 @@ once, entering the key at the prompt:
 
 Environment, exported or written to ${THIS_DIR}/.env. A variable already set in the environment
 takes precedence over the same name in .env. .env is read as NAME=value lines, never run as shell
-code, so it cannot run commands (see script/dotenv.sh).
+code, so it cannot run commands (see script/dotenv.sh). Only the names below are read from .env;
+any other name there is ignored with a message.
 
   RPC_URL               JSON-RPC endpoint of the target chain, e.g. http://localhost:8545
   ETH_KEYSTORE_ACCOUNT  name of the keystore account in ~/.foundry/keystores that deploys
   ETH_PASSWORD          path of a file holding that keystore's password, readable only by you
-                        (chmod 600). forge's output goes to deploy.log, so it cannot prompt for
-                        the password.
+                        (chmod 600). A relative path is relative to the directory you run this
+                        script from, also when it is set in .env; a leading ~/ is expanded.
+                        forge's output goes to deploy.log, so it cannot prompt for the password.
   MULTI_SIG and the registry's initial parameters, which script/DeployDiamond.s.sol reads:
     TASK_DURATION_CAP_SEC REGISTRY_MAX_GAS_CAP AUTOMATION_BASE_FEE_PER_SEC FLAT_REGISTRATION_FEE
     CONGESTION_THRESHOLD_PERCENTAGE CONGESTION_BASE_FEE_PER_SEC CONGESTION_EXPONENT
@@ -57,8 +59,14 @@ esac
 # load_dotenv: reads .env as data, never as shell code; see script/dotenv.sh.
 # shellcheck source=script/dotenv.sh
 source "${THIS_DIR}/script/dotenv.sh"
+# The variables usage() documents; load_dotenv ignores any other name in .env.
+dotenv_names=(RPC_URL ETH_KEYSTORE_ACCOUNT ETH_PASSWORD MULTI_SIG
+    TASK_DURATION_CAP_SEC REGISTRY_MAX_GAS_CAP AUTOMATION_BASE_FEE_PER_SEC FLAT_REGISTRATION_FEE
+    CONGESTION_THRESHOLD_PERCENTAGE CONGESTION_BASE_FEE_PER_SEC CONGESTION_EXPONENT
+    MAX_CONGESTION_EXPONENT TASK_CAPACITY CYCLE_DURATION_SEC SYS_TASK_DURATION_CAP_SEC
+    SYS_REGISTRY_MAX_GAS_CAP SYS_TASK_CAPACITY AUTOMATION_ENABLED REGISTRATION_ENABLED)
 if [ -f "${THIS_DIR}/.env" ]; then
-    load_dotenv "${THIS_DIR}/.env"
+    load_dotenv "${THIS_DIR}/.env" "${dotenv_names[@]}"
 fi
 
 : "${RPC_URL:?RPC_URL is required; run with --help for usage}"

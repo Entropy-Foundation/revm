@@ -15,6 +15,18 @@ set -uo pipefail
 
 PROJECT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 TEST_BASH=${TEST_BASH:-bash}
+
+# The scripts run with this harness's environment. Every variable they read, from the environment
+# or from .env, is unset here first, so that a variable set in the shell running the tests cannot
+# change a result: only what a test exports reaches the scripts.
+unset RPC_URL ETH_KEYSTORE_ACCOUNT ETH_PASSWORD MULTI_SIG WSUPRA \
+    TASK_DURATION_CAP_SEC REGISTRY_MAX_GAS_CAP AUTOMATION_BASE_FEE_PER_SEC FLAT_REGISTRATION_FEE \
+    CONGESTION_THRESHOLD_PERCENTAGE CONGESTION_BASE_FEE_PER_SEC CONGESTION_EXPONENT \
+    MAX_CONGESTION_EXPONENT TASK_CAPACITY CYCLE_DURATION_SEC SYS_TASK_DURATION_CAP_SEC \
+    SYS_REGISTRY_MAX_GAS_CAP SYS_TASK_CAPACITY AUTOMATION_ENABLED REGISTRATION_ENABLED \
+    EVM_RPC_URL EVM_FOUNDATION_OWNERS CLI_PROFILE_PASSWORD FoundationWallet Timeout \
+    BlockMetadata AutomationRegistry SelectorGasLimit AccountToAuthorize EnableAutomation \
+    GOV_TXN_INDEX GOV_TXN_CONTENT_HASH FOUNDRY_SENDER
 failures=0
 tests=0
 
@@ -40,6 +52,8 @@ function setup() {
     cat > "${WORK}/bin/forge" <<'STUB'
 #!/bin/bash
 echo "forge $*" >> "${ARGV_LOG}"
+# FOUNDRY_SENDER, a variable forge reads, as forge would see it; the .env tests set it.
+if [ -n "${FOUNDRY_SENDER+set}" ]; then echo "forge-env FOUNDRY_SENDER=${FOUNDRY_SENDER}" >> "${ARGV_LOG}"; fi
 case " $* " in
     *" digest() "*) echo "TxnContentHash: ${STUB_DIGEST}" ;;
     *DeployWrappedSupra*) echo "WrappedSupra deployed at: 0x1111111111111111111111111111111111111111" ;;
@@ -71,7 +85,8 @@ function teardown() {
 }
 
 # Runs the script $1 of the scratch project with the remaining arguments, under TEST_BASH, with
-# the stubs first on PATH and a clean environment apart from the variables the caller exports.
+# the stubs first on PATH. The script inherits this harness's environment, from which the
+# variables the scripts read were unset at the start, plus what the test exports.
 # Sets STATUS and OUTPUT (stdout and stderr).
 function run_script() {
     local script=$1
@@ -236,6 +251,45 @@ EOF
     assert_logged "--rpc-url http://from-dotenv:8545"
     [ ! -e "${WORK}/pwned-substitution" ] || fail ".env command substitution was run"
     [ ! -e "${WORK}/pwned-command" ] || fail ".env command line was run"
+}
+
+# .env can set only the variables the script documents: any other name, such as one forge reads,
+# is ignored with a message.
+function test_deploy_dotenv_ignores_names_the_script_does_not_read() {
+    deploy_env
+    unset RPC_URL
+    printf 'RPC_URL=http://from-dotenv:8545\nFOUNDRY_SENDER=0x00000000000000000000000000000000000000ee\n' \
+        > "${WORK}/project/.env"
+    run_script deploy_automation_registry.sh
+    assert_status 0
+    assert_output_contains "Ignoring FOUNDRY_SENDER"
+    assert_logged "--rpc-url http://from-dotenv:8545"
+    assert_not_logged "forge-env FOUNDRY_SENDER"
+}
+
+# The resume variables are read from the environment only, so a pair left in .env does not make a
+# run resume a pending transaction.
+function test_submit_dotenv_ignores_the_resume_variables() {
+    resume_env
+    unset GOV_TXN_INDEX GOV_TXN_CONTENT_HASH
+    printf 'GOV_TXN_INDEX=3\nGOV_TXN_CONTENT_HASH=%s\n' "${STORED_HASH}" > "${WORK}/project/.env"
+    export STUB_DIGEST=${STORED_HASH}
+    run_script submit_governance_action.sh EnableDisableAutomation
+    assert_output_contains "Ignoring GOV_TXN_INDEX"
+    assert_output_contains "Ignoring GOV_TXN_CONTENT_HASH"
+    if grep -qF "Resuming pending transaction" <<< "${OUTPUT}"; then
+        fail "a resume variable from .env was used"
+    fi
+}
+
+# load_dotenv refuses to run without the list of names to read.
+function test_load_dotenv_requires_the_names_to_read() {
+    printf 'RPC_URL=http://from-dotenv:8545\n' > "${WORK}/project/.env"
+    OUTPUT=$("${TEST_BASH}" -c 'source "$1"; load_dotenv "$2"' _ \
+        "${WORK}/project/script/dotenv.sh" "${WORK}/project/.env" 2>&1)
+    STATUS=$?
+    assert_status 1
+    assert_output_contains "no variable names given"
 }
 
 function test_dotenv_does_not_override_the_environment() {

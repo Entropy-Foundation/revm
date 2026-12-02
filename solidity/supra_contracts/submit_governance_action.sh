@@ -31,7 +31,9 @@ set -euo pipefail
 # Environment, exported or written to a `.env` file next to this script. A variable that is
 # already set in the environment takes precedence over the same name in `.env`, so a leftover
 # `.env` cannot redirect an explicitly configured run. `.env` lines are NAME=value; values are
-# taken literally (one pair of surrounding quotes is removed), with no shell expansion.
+# taken literally (one pair of surrounding quotes is removed), with no shell expansion. Only the
+# names listed below are read from `.env`; any other name there is ignored with a message.
+# GOV_TXN_INDEX and GOV_TXN_CONTENT_HASH (resuming, above) are read from the environment only.
 #
 #   EVM_RPC_URL           EVM JSON-RPC endpoint of the target chain, e.g.
 #                         https://rpc-devnet.supra.com/rpc/v1/eth or
@@ -87,8 +89,13 @@ function read_content_hash() {
     { grep -o "TxnContentHash: 0x[0-9a-fA-F]*" || true; } | head -1 | cut -d " " -f2
 }
 
+# The variables documented at the top of this file; load_dotenv ignores any other name in .env.
+# GOV_TXN_INDEX and GOV_TXN_CONTENT_HASH are not among them: they resume one particular run, so
+# they are set for that run only, never left in .env.
+dotenv_names=(EVM_RPC_URL EVM_FOUNDATION_OWNERS CLI_PROFILE_PASSWORD FoundationWallet Timeout
+    BlockMetadata AutomationRegistry SelectorGasLimit AccountToAuthorize EnableAutomation)
 if [ -f "${THIS_DIR}/.env" ]; then
-    load_dotenv "${THIS_DIR}/.env"
+    load_dotenv "${THIS_DIR}/.env" "${dotenv_names[@]}"
 fi
 
 : "${EVM_RPC_URL:?EVM_RPC_URL is required: foundry.toml names no RPC endpoint}"

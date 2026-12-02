@@ -3,7 +3,10 @@
 //! the bytecode it produces (Entropy-Foundation/smr-moonshot#4923).
 //!
 //! The steps change this process's environment (`HOME`, `FOUNDRY_*`, `DAPP_*`), so they run
-//! in one test function, in order, in a test binary of their own.
+//! in one test function, in order, in a test binary of their own. They rely on `HOME` and on
+//! Unix symbolic links, so the file builds on Unix only.
+
+#![cfg(unix)]
 
 mod common;
 
@@ -81,6 +84,20 @@ fn compiled_bytecode_depends_on_the_project_foundry_toml_alone() {
         "ambient FOUNDRY_*/DAPP_* variables"
     );
     for var in ["FOUNDRY_OPTIMIZER", "DAPP_BUILD_OPTIMIZE", "FOUNDRY_CONFIG"] {
+        assert!(std::env::var_os(var).is_none(), "{var} is removed");
+    }
+
+    // foundry-config trims variable names and matches them ignoring ASCII case, so these
+    // variants turn the optimizer off just as FOUNDRY_OPTIMIZER does. They are removed too.
+    let project = TempProject::new("ambient-env-variants", true);
+    std::env::set_var("foundry_optimizer", "false");
+    std::env::set_var(" Foundry_Optimizer ", "false");
+    assert_eq!(
+        compile(&project, &[]),
+        baseline,
+        "case and space variants of FOUNDRY_* names"
+    );
+    for var in ["foundry_optimizer", " Foundry_Optimizer "] {
         assert!(std::env::var_os(var).is_none(), "{var} is removed");
     }
 

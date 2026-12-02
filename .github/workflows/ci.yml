@@ -156,6 +156,22 @@ jobs:
         working-directory: ./solidity/supra_contracts
         run: FOUNDRY_PROFILE=production forge build --sizes
 
+  # The operator scripts must run under macOS's /bin/bash, which is bash 3.2. The same tests as
+  # in forge-tests (stub forge and cast, so neither is installed), with the scripts run by it.
+  operator-scripts-macos:
+    name: operator scripts (macOS /bin/bash 3.2)
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check that /bin/bash is bash 3.2
+        run: /bin/bash -c '[[ "${BASH_VERSION}" == 3.2.* ]] || { echo "/bin/bash is ${BASH_VERSION}, not 3.2" >&2; exit 1; }'
+      - name: Run operator script tests under /bin/bash
+        working-directory: ./solidity/supra_contracts
+        env:
+          TEST_BASH: /bin/bash
+        run: /bin/bash ./test/shell/operator_scripts_test.sh
+
   genesis-bytecode-checks:
     name: genesis bytecode checks (release profile)
     runs-on: ubuntu-latest
