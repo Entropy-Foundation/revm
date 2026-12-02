@@ -40,6 +40,13 @@ import {IBlockMeta} from "./interfaces/IBlockMeta.sol";
  *    BLOCK_PROLOGUE_GAS_MEASURED_SPECS (crates/supra-extension/src/transactions/block_metadata.rs). An upgraded
  *    implementation keeps the registration checks, and its blockPrologue is measured with
  *    crates/ee-tests/src/block_prologue_gas.rs against its reserves before the upgrade.
+ *
+ * Registered hooks (Entropy-Foundation/smr-moonshot#5366):
+ *  - The owner registers a hook only after testing it, and only a hook whose call reads state that the hook touches
+ *    in every block, so that the state is in the validators' caches when blockPrologue runs.
+ *  - BLOCK_METADATA_GAS_LIMIT then bounds the time blockPrologue adds to a block when a hook is misconfigured. The
+ *    doc of DEFAULT_BLOCK_METADATA_GAS_LIMIT (crates/supra-extension/src/transactions/block_metadata.rs) gives the
+ *    measured time.
  */
 
 contract BlockMeta is Ownable2StepUpgradeable, UUPSUpgradeable, ReentrancyGuardTransient, IBlockMeta {
@@ -117,6 +124,8 @@ contract BlockMeta is Ownable2StepUpgradeable, UUPSUpgradeable, ReentrancyGuardT
      */
 
     /// @notice Registers a function selector.
+    /// @dev Register only a hook that has been tested and whose call reads only state the hook touches in every
+    ///      block; see "Registered hooks" in the contract's documentation.
     /// @param _targetContract The target contract address.
     /// @param _selector Function selector to be called on target contract.
     /// @param _gasLimit Gas limit for this function.
@@ -160,6 +169,8 @@ contract BlockMeta is Ownable2StepUpgradeable, UUPSUpgradeable, ReentrancyGuardT
 
     /// @notice Updates the entire execution order.
     /// @dev _executions entries must be packed as [target(160) | selector(32) | gasLimit(64)]
+    ///      Every entry's target must meet the conditions under "Registered hooks" in the contract's documentation:
+    ///      tested before it is registered, and its call reads only state the hook touches in every block.
     /// @param _executions An array of packed execution entries representing the new execution order.
     function updateExecutionOrder(uint256[] calldata _executions) external onlyOwner nonReentrant {
         uint256 inputCount = _executions.length;

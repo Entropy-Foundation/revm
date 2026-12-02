@@ -614,10 +614,9 @@ lists holding only live tasks, which `LibCore.buildAliveOrderedTaskIds` returns 
 scanning.
 `MonitorCycleEndGas.t.sol`, measured the same way, gives the same 200-task figure and the
 table in `configs.rs`'s `MAX_SUPPORTED_AUTOMATION_TASKS` documentation (50 to 800 tasks); its
-boundary scan puts the most live tasks that fit `BLOCK_METADATA_GAS_LIMIT` at 2,656. A list
-holding removed tasks is scanned entry by entry and costs more (below); extrapolating the
-200-task churn figure linearly (not measured), a capacity of about 1,070 tasks fits
-`BLOCK_METADATA_GAS_LIMIT` at the bound.
+boundary scan puts the most live tasks whose cycle end fits a direct call with
+`BLOCK_METADATA_GAS_LIMIT` (2^24) at 2,656. A list holding removed tasks is scanned entry by
+entry and costs more (below).
 
 Those figures are for a list holding only live tasks. A task removed during a cycle stays in
 the registry's ordered task list until a compaction drops it, and `monitorCycleEnd` compacts
@@ -637,6 +636,31 @@ removed entries):
 | Any block, no compaction due (200 live, 66 removed) | 14,913 |
 | Per-block compaction at the bound | 1,887,402 |
 | Cycle end at the bound | 3,126,023 |
+
+A `BlockMeta` entry gets less than a direct call: it is registered with at most the
+single-entry budget, 16,228,524 gas (`BlockMeta.maxRegistrableGasLimit()` with no other entry
+registered), and the registry diamond's DELEGATECALL to its facet keeps 1/64 of the gas it is
+called with. smr-moonshot's `consensus/execution/benches/block_prologue_time.rs` registers
+`monitorCycleEnd` with the whole budget, builds the registry through its own calls with the
+capacity split into user and system tasks as 160 and 40 are, and finds the largest capacity
+whose cycle end succeeds (Entropy-Foundation/smr-moonshot#5366):
+
+| Ordered task list | Largest capacity | Cycle end gas, before refunds | First capacity that fails |
+| --- | ---: | ---: | ---: |
+| At the scan bound | 1,056 | 15,977,506 | 1,057 |
+| Live tasks only | 2,528 | 15,967,849 | 2,529 |
+
+Its execution time on an Intel Xeon Platinum 8358 with 16 vCPUs (release build) on
+2026-12-02, as the median of 7 blocks of execution and commit of the block-metadata
+transaction. "Warm" follows a block that ran the same call, as on a running node, where the
+executor's `hasActiveTaskOfType` check reads each active task's record in every block. "Cold"
+reopens the store and drops the page cache before the block, as after a restart:
+
+| Ordered task list | Capacity | Warm | Cold |
+| --- | ---: | ---: | ---: |
+| At the scan bound | 200 | 3.1 ms | 27.9 ms |
+| At the scan bound | 1,056 | 25.6 ms | 44.4 ms |
+| Live tasks only | 2,528 | 5.1 ms | 26.7 ms |
 
 Register `monitorCycleEnd` with headroom over the cycle-end figure at the bound for the
 registry's capacity, for instance 4,000,000 at 200 tasks; the smr-moonshot localnet end-to-end
