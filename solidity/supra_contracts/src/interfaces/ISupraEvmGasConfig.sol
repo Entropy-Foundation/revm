@@ -5,10 +5,11 @@ pragma solidity 0.8.34;
 /// @notice The chain's governed EVM gas parameters, exposed to EVM contracts at the Supra-reserved
 /// address `0x0000000000000000000000000000000053555005`.
 ///
-/// The two figures are the ones the chain itself enforces on every EVM transaction: the
+/// The first two figures are the ones the chain itself enforces on every EVM transaction: the
 /// per-transaction gas cap that bounds a transaction's gas limit, and the minimum gas price, which
-/// is the block's base fee in wei. They are governed on chain and can change at an epoch boundary,
-/// so a contract that has to agree with what the chain will accept reads them here instead of
+/// is the block's base fee in wei. The third is the gas the native-crossing precompile charges a
+/// recorded crossing. They are governed on chain and can change at an epoch boundary, so a
+/// contract that has to agree with what the chain will accept or charge reads them here instead of
 /// hard-coding a copy that governance can make stale. The automation registry is one such
 /// contract: it refuses to register a task the chain could never execute.
 ///
@@ -67,4 +68,28 @@ interface ISupraEvmGasConfig {
     ///
     /// @return The minimum gas price, in wei per gas unit.
     function minGasPrice() external view returns (uint256);
+
+    /// @notice The SupraEVM gas that the native-crossing precompile, {ISupraNativeCrossing}, charges
+    /// a recorded crossing in the current epoch, in addition to the cost of the call itself.
+    ///
+    /// The figure is derived each epoch from that epoch's gas schedule. It prices SupraEVM's own
+    /// work for the crossing and the SupraMVM account that the crossing's payment can create, so it
+    /// changes when governance changes the gas schedule.
+    ///
+    /// # Rules
+    ///
+    /// No caller rule, as for {txGasLimitCap}.
+    ///
+    /// The value is the one in force for the epoch of the block being executed, the same for every
+    /// transaction in the block, and the same in block execution and in RPC simulation.
+    ///
+    /// The call data must be the bare four-byte selector. The refusals are therefore
+    /// {UnknownSelector} and {MalformedInput}.
+    ///
+    /// # Cost
+    ///
+    /// A fixed 20 gas in addition to the cost of the call itself.
+    ///
+    /// @return The gas a recorded crossing is charged, in gas units.
+    function crossingGasCost() external view returns (uint64);
 }
