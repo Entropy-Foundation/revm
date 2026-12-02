@@ -33,6 +33,13 @@ import {IBlockMeta} from "./interfaces/IBlockMeta.sol";
  *    the proxy's DELEGATECALL to this implementation and the CALL to each entry, each of which keeps 1/64 of the gas.
  *  - blockPrologue's own cost per entry does not depend on what a target returns, and the entry list and the
  *    implementation cannot change while it runs.
+ *  - The bound holds while the node's gas limit for the transaction is at least BLOCK_METADATA_GAS_LIMIT. The two
+ *    are equal. A change to the limit that is not made at one block ships the node's limit first when raising it
+ *    and this contract's first when lowering it.
+ *  - ENTRY_GAS_RESERVE and PROLOGUE_GAS_RESERVE cover this implementation's blockPrologue under the specs listed in
+ *    BLOCK_PROLOGUE_GAS_MEASURED_SPECS (crates/supra-extension/src/transactions/block_metadata.rs). An upgraded
+ *    implementation keeps the registration checks, and its blockPrologue is measured with
+ *    crates/ee-tests/src/block_prologue_gas.rs against its reserves before the upgrade.
  */
 
 contract BlockMeta is Ownable2StepUpgradeable, UUPSUpgradeable, ReentrancyGuardTransient, IBlockMeta {
