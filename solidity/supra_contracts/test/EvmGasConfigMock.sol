@@ -23,7 +23,7 @@ library EvmGasConfigMock {
 
     /// @dev Default crossing gas cost: the figure at the default gas schedule, well below the
     /// default per-transaction gas cap.
-    uint64 internal constant DEFAULT_CROSSING_GAS_COST = 3_173_432;
+    uint64 internal constant DEFAULT_CROSSING_GAS_COST = 3_188_432;
 
     /// @dev Serves all three figures at their defaults.
     function mockDefaults(Vm vm) internal {

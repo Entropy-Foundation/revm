@@ -54,7 +54,7 @@ library EvmGasConfigStandIn {
 
     /// @dev The crossing gas cost at the default gas schedule, served when
     /// `CHAIN_CROSSING_GAS_COST` is not set.
-    uint64 internal constant DEFAULT_CROSSING_GAS_COST = 3_173_432;
+    uint64 internal constant DEFAULT_CROSSING_GAS_COST = 3_188_432;
 
     /// @dev Etches a stand-in serving `CHAIN_TX_GAS_LIMIT_CAP`, `CHAIN_MIN_GAS_PRICE` and
     /// `CHAIN_CROSSING_GAS_COST`, or the defaults when they are not set. A cap or cost that does
