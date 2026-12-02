@@ -3,6 +3,8 @@ pragma solidity 0.8.34;
 
 import {BaseDiamondTest, FailingERC20} from "./BaseDiamondTest.t.sol";
 import {IConfigFacet} from "../src/interfaces/IConfigFacet.sol";
+import {ICoreFacet} from "../src/interfaces/ICoreFacet.sol";
+import {ICoreViewFacet} from "../src/interfaces/ICoreViewFacet.sol";
 import {IRegistryFacet} from "../src/interfaces/IRegistryFacet.sol";
 import {LibUtils} from "../src/libraries/LibUtils.sol";
 import {LibDiamond} from "../src/libraries/LibDiamond.sol";
@@ -239,6 +241,71 @@ contract ConfigFacetTest is BaseDiamondTest {
 
         vm.prank(admin);
         IConfigFacet(diamondAddr).withdrawFees(0.002 ether, admin);
+    }
+
+    /// @dev Test to ensure 'withdrawFees' reverts with 'CycleTransitionInProgress' while the cycle is FINISHED,
+    /// i.e. while the transition into the next cycle has not been processed. The balance covers the
+    /// amount and the locked totals, so the cycle state is the only reason for the revert.
+    function testWithdrawFeesRevertsWhenCycleFinished() public {
+        registerUst(diamondAddr, 2450);
+        endCycleAsVmSigner(diamondAddr);
+        assertCycleState(LibCommon.CycleState.FINISHED);
+
+        vm.expectRevert(IConfigFacet.CycleTransitionInProgress.selector);
+        vm.prank(admin);
+        IConfigFacet(diamondAddr).withdrawFees(0.002 ether, admin);
+    }
+
+    /// @dev Test to ensure 'withdrawFees' reverts with 'CycleTransitionInProgress' while the cycle is SUSPENDED,
+    /// i.e. after automation was disabled with tasks still to be processed.
+    function testWithdrawFeesRevertsWhenCycleSuspended() public {
+        registerUst(diamondAddr, 2450);
+        endCycleAsVmSigner(diamondAddr);
+        vm.prank(admin);
+        ICoreFacet(diamondAddr).disableAutomation();
+        assertCycleState(LibCommon.CycleState.SUSPENDED);
+
+        vm.expectRevert(IConfigFacet.CycleTransitionInProgress.selector);
+        vm.prank(admin);
+        IConfigFacet(diamondAddr).withdrawFees(0.002 ether, admin);
+    }
+
+    /// @dev Test to ensure 'withdrawFees' is accepted while the registry is READY (automation
+    /// disabled with no task left to process): no transition is pending there.
+    function testWithdrawFeesSucceedsWhenCycleReady() public {
+        vm.prank(admin);
+        ICoreFacet(diamondAddr).disableAutomation();
+        assertCycleState(LibCommon.CycleState.READY);
+        deal(address(wsupra), diamondAddr, 1 ether);
+
+        vm.prank(admin);
+        IConfigFacet(diamondAddr).withdrawFees(1 ether, admin);
+        assertEq(wsupra.balanceOf(admin), 1 ether);
+        assertEq(wsupra.balanceOf(diamondAddr), 0);
+    }
+
+    /// @dev Test to ensure 'withdrawFees' succeeds again once the transition has been processed and
+    /// the next cycle has STARTED.
+    function testWithdrawFeesSucceedsAfterTransitionCompletes() public {
+        // The first registration gets task index 0.
+        registerUst(diamondAddr, 2450);
+        uint64 endedCycle = endCycleAsVmSigner(diamondAddr);
+        uint64[] memory tasks = new uint64[](1);
+        tasks[0] = 0;
+        vm.prank(LibUtils.VM_SIGNER, LibUtils.VM_SIGNER);
+        ICoreFacet(diamondAddr).processTasks(endedCycle + 1, tasks);
+        assertCycleState(LibCommon.CycleState.STARTED);
+
+        uint256 adminBefore = wsupra.balanceOf(admin);
+        vm.prank(admin);
+        IConfigFacet(diamondAddr).withdrawFees(0.002 ether, admin);
+        assertEq(wsupra.balanceOf(admin), adminBefore + 0.002 ether);
+    }
+
+    /// @dev Asserts the registry's current cycle state.
+    function assertCycleState(LibCommon.CycleState _expected) private view {
+        ( , , , LibCommon.CycleState state) = ICoreViewFacet(diamondAddr).getCycleInfo();
+        assertEq(uint8(state), uint8(_expected));
     }
 
     /// @dev Test to ensure 'withdrawFees' reverts if ERC20 transfer fails.

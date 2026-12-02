@@ -1101,6 +1101,32 @@ contract RegistryFacetTest is BaseDiamondTest {
         assertTrue(IRegistryViewFacet(diamondAddr).ifTaskExists(0));
     }
 
+    /// @dev Test to ensure 'register' bounds the combined byte length of the auxData entries
+    /// independently of their number: two entries are within an entry-count cap of 2, and their
+    /// 101 bytes are one byte above a total-length cap of 100. The 100-byte case is accepted by
+    /// 'testRegisterSucceedsWithAuxDataAfterOwnerRaisesCap'.
+    function testRegisterRevertsIfAuxDataTotalLengthExceedsCap() public {
+        bytes[] memory auxData = new bytes[](2);
+        auxData[0] = new bytes(50);
+        auxData[1] = new bytes(51);
+        bytes memory payload = createPayload(0, address(wsupra), abi.encodeCall(WrappedSupra.withdraw, 100));
+        bytes memory predicate = createPredicate(diamondAddr);
+
+        vm.prank(admin);
+        IConfigFacet(diamondAddr).updateDataLengthCaps(4096, 2048, 100, 2);
+        // The caps apply at the next cycle boundary.
+        endCycleAsVmSigner(diamondAddr);
+
+        vm.startPrank(alice);
+        wsupra.deposit{value: 100 ether}();
+        wsupra.approve(diamondAddr, type(uint256).max);
+        vm.expectRevert(IRegistryFacet.AuxDataTooLarge.selector);
+        IRegistryFacet(diamondAddr).register(
+            payload, predicate, uint64(block.timestamp + 1250), uint128(100_000), uint128(4 gwei), uint128(60.1 ether), 0, auxData
+        );
+        vm.stopPrank();
+    }
+
     // ::::::::::::::::::::::::::::::::::::::::::::::::::::: Tests related to 'registerSystemTask' :::::::::::::::::::::::::::::::::::::::::::::::::::::
 
     /// @dev Test to ensure 'registerSystemTask' reverts if caller is not authorized.
@@ -1633,6 +1659,26 @@ contract RegistryFacetTest is BaseDiamondTest {
         IRegistryFacet(diamondAddr).cancelSystemTasks(taskIndexes);
     }
 
+    /// @dev Test to ensure 'cancelSystemTasks' emits TasksCancelled containing only the tasks
+    /// actually cancelled, even when the input also contains non-existent indexes.
+    function testCancelSystemTasksEmitsOnlyExistingTasks() public {
+        testRegisterSystemTask(); // task 0
+        nextBlock();
+
+        uint64[] memory taskIndexes = new uint64[](2);
+        taskIndexes[0] = 0;
+        taskIndexes[1] = 999; // does not exist
+
+        LibCommon.TaskCancelled[] memory expectedCancelledTasks = new LibCommon.TaskCancelled[](1);
+        expectedCancelledTasks[0] = LibCommon.TaskCancelled(0, LibCommon.TaskType.GST, keccak256("txHash"));
+
+        vm.expectEmit(true, false, false, true, diamondAddr);
+        emit IRegistryFacet.TasksCancelled(expectedCancelledTasks, bob);
+
+        vm.prank(bob);
+        IRegistryFacet(diamondAddr).cancelSystemTasks(taskIndexes);
+    }
+
     /// @dev Test to ensure 'cancelSystemTasks' on an already-ACTIVE GST (post cycle-transition)
     /// only flips its state to CANCELLED and reduces the sys gas committed for the next cycle,
     /// rather than removing it from storage the way cancelling a PENDING task does.
@@ -2088,6 +2134,30 @@ contract RegistryFacetTest is BaseDiamondTest {
 
         vm.prank(bob);
         IRegistryFacet(diamondAddr).stopSystemTasks(taskUint64);
+    }
+
+    /// @dev Test to ensure 'stopSystemTasks' emits TasksStopped containing only the tasks actually
+    /// stopped, even when the input also contains non-existent indexes.
+    function testStopSystemTasksEmitsOnlyExistingTasks() public {
+        testRegisterSystemTask(); // task 0
+
+        uint64[] memory activated = new uint64[](1);
+        activated[0] = 0;
+        processCycleTransition(diamondAddr, activated);
+
+        uint64[] memory taskIndexes = new uint64[](2);
+        taskIndexes[0] = 0;
+        taskIndexes[1] = 999; // does not exist
+
+        // A GST paid no fee, so both refunds are zero.
+        LibCommon.TaskStopped[] memory expectedStoppedTasks = new LibCommon.TaskStopped[](1);
+        expectedStoppedTasks[0] = LibCommon.TaskStopped(0, 0, 0, keccak256("txHash"));
+
+        vm.expectEmit(true, false, false, true, diamondAddr);
+        emit IRegistryFacet.TasksStopped(expectedStoppedTasks, bob);
+
+        vm.prank(bob);
+        IRegistryFacet(diamondAddr).stopSystemTasks(taskIndexes);
     }
 
     // :::::::::::::::::::::::::::::::::::::::::::::::::::::: Tests related to view functions ::::::::::::::::::::::::::::::::::::::::::::::::::::::

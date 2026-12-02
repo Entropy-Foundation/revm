@@ -743,6 +743,33 @@ mod tests {
     use context::transaction::Transaction;
     use context::TxEnv;
 
+    /// `AutomationTaskState` decodes `LibCommon.TaskState` by its `uint8` value, so the two list
+    /// the same variants in the same order (Entropy-Foundation/smr-moonshot#4923).
+    #[test]
+    fn automation_task_state_mirrors_lib_common_task_state() {
+        crate::solidity_enums::assert_mirrors_lib_common_enum(
+            "TaskState",
+            &[
+                ("PENDING", AutomationTaskState::Pending),
+                ("ACTIVE", AutomationTaskState::Active),
+                ("CANCELLED", AutomationTaskState::Cancelled),
+            ],
+        );
+    }
+
+    /// `AutomatedTransactionType` decodes `LibCommon.TaskType` by its `uint8` value, so the two
+    /// list the same variants in the same order (Entropy-Foundation/smr-moonshot#4923).
+    #[test]
+    fn automated_transaction_type_mirrors_lib_common_task_type() {
+        crate::solidity_enums::assert_mirrors_lib_common_enum(
+            "TaskType",
+            &[
+                ("UST", AutomatedTransactionType::UST),
+                ("GST", AutomatedTransactionType::GST),
+            ],
+        );
+    }
+
     type PredicateType = (
         alloy_sol_types::sol_data::Address,
         alloy_sol_types::sol_data::Bytes,

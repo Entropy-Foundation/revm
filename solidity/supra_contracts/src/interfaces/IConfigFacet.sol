@@ -68,6 +68,9 @@ interface IConfigFacet {
     error AddressDoesNotExist();
     error AlreadyDisabled();
     error AlreadyEnabled();
+    /// @dev `withdrawFees` was called while a cycle transition is pending, i.e. the cycle is FINISHED
+    ///      or SUSPENDED (see `ConfigFacet.withdrawFees`). Retry once the transition is processed.
+    error CycleTransitionInProgress();
     error InvalidAmount();
     error InsufficientBalance();
     error RequestExceedsLockedBalance();
