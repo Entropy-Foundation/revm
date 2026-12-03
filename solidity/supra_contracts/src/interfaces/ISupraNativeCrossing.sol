@@ -134,10 +134,11 @@ interface ISupraNativeCrossing {
     ///
     /// # Cost
     ///
-    /// A fixed 100,000 gas in addition to the cost of the call itself. It prices the Move-side
-    /// settlement the crossing causes - a durable queue row, a row in the next block's settlement
-    /// transaction, and the escrow withdrawal and deposit that transaction performs - none of
-    /// which the Move side charges for.
+    /// The epoch's `crossingGasCost()`, read from the gas-config precompile
+    /// ({ISupraEvmGasConfig-crossingGasCost}), in addition to the cost of the call itself. The
+    /// figure is derived each epoch from the epoch's gas schedule. It prices SupraEVM's own work
+    /// for the crossing and the SupraMVM account that the crossing's payment can create, neither
+    /// of which is charged where it happens.
     ///
     /// It is charged after every rule above has passed and before anything is debited, so **a
     /// refused crossing is charged nothing** and only a recorded crossing pays for one. A frame
