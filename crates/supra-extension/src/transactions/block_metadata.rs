@@ -28,10 +28,10 @@ use primitives::TxKind;
 /// and replay of earlier blocks selects this constant by height, feature flag or EVM spec.
 ///
 /// The limit bounds the time `blockPrologue()` adds to a block when a registered hook is misconfigured. A hook that
-/// spends the whole single-entry budget, 16,228,524 gas, on computation or on state it touches in every block took
-/// at most about 0.29 s (the slowest such workload, `KECCAK256` over 32 KiB, ran at 56.2 Mgas/s): the median of
-/// smr-moonshot's `consensus/execution/benches/block_prologue_time.rs` on an Intel Xeon Platinum 8358 with 16 vCPUs,
-/// release build, Osaka, on 2026-12-02 (Entropy-Foundation/smr-moonshot#5366).
+/// reads only state it touches in every block and spends the whole single-entry budget, 16,228,524 gas, took at most
+/// about 0.76 s, whatever operations or precompiles it spent the gas on: the medians of smr-moonshot's
+/// `consensus/execution/benches/block_prologue_time.rs` on an Intel Xeon Platinum 8358 with 16 vCPUs, release build,
+/// Osaka, on 2026-12-02 (Entropy-Foundation/smr-moonshot#5366).
 /// `BlockMeta`'s owner registers only hooks that are tested and that read only state they touch in every block
 /// (`BlockMeta.register`), and a slowdown of 2 to 3 s per block while a misconfigured hook is corrected is
 /// tolerated, so the limit is not derived from a per-block time budget.

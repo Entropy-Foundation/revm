@@ -652,15 +652,14 @@ whose cycle end succeeds (Entropy-Foundation/smr-moonshot#5366):
 
 Its execution time on an Intel Xeon Platinum 8358 with 16 vCPUs (release build) on
 2026-12-02, as the median of 7 blocks of execution and commit of the block-metadata
-transaction. "Warm" follows a block that ran the same call, as on a running node, where the
-executor's `hasActiveTaskOfType` check reads each active task's record in every block. "Cold"
-reopens the store and drops the page cache before the block, as after a restart:
+transaction, each following a block that ran the same call, as on a running node, where the
+executor's `hasActiveTaskOfType` check reads each active task's record in every block:
 
-| Ordered task list | Capacity | Warm | Cold |
-| --- | ---: | ---: | ---: |
-| At the scan bound | 200 | 3.1 ms | 27.9 ms |
-| At the scan bound | 1,056 | 25.6 ms | 44.4 ms |
-| Live tasks only | 2,528 | 5.1 ms | 26.7 ms |
+| Ordered task list | Capacity | Time |
+| --- | ---: | ---: |
+| At the scan bound | 200 | 3.1 ms |
+| At the scan bound | 1,056 | 25.6 ms |
+| Live tasks only | 2,528 | 5.1 ms |
 
 Register `monitorCycleEnd` with headroom over the cycle-end figure at the bound for the
 registry's capacity, for instance 4,000,000 at 200 tasks; the smr-moonshot localnet end-to-end
