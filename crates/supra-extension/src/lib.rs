@@ -5,6 +5,8 @@
 pub mod build_utils;
 pub mod contracts;
 pub mod errors;
+#[cfg(test)]
+mod solidity_enums;
 #[allow(missing_docs, missing_debug_implementations)]
 #[allow(elided_lifetimes_in_paths)]
 mod supra_contract_bindings;

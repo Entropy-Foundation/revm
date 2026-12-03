@@ -1134,6 +1134,26 @@ contract DiamondInitTest is BaseDiamondTest {
     function testDiamondLoupeInterfaceIdIsStandard() public pure {
         assertEq(type(IDiamondLoupe).interfaceId, bytes4(0x48e2b093));
     }
+
+    /// @dev Test to ensure the registry's AppStorage lives at its namespaced slot, derived as
+    /// keccak256(abi.encode(uint256(keccak256("supra.automation.registry.appstorage")) - 1))
+    /// & ~bytes32(uint256(0xff)), and not at slot 0, where a facet's inherited state variables
+    /// would be laid out (#47, #3451). The derivation is recomputed here rather than read from
+    /// LibAppStorage.APP_STORAGE_POSITION, so a change to that constant fails this test.
+    /// AppStorage's first slot packs automationEnabled (byte 0), registrationEnabled (byte 1) and
+    /// erc20Supra (bytes 2-21), all set by initialisation.
+    function testAppStorageIsAtItsNamespacedSlot() public view {
+        bytes32 expectedSlot = keccak256(
+            abi.encode(uint256(keccak256("supra.automation.registry.appstorage")) - 1)
+        ) & ~bytes32(uint256(0xff));
+
+        uint256 head = uint256(vm.load(diamondAddr, expectedSlot));
+        assertEq(head & 0xff, 1, "automationEnabled is stored at the namespaced slot");
+        assertEq((head >> 8) & 0xff, 1, "registrationEnabled is stored at the namespaced slot");
+        assertEq(address(uint160(head >> 16)), address(wsupra), "erc20Supra is stored at the namespaced slot");
+
+        assertEq(vm.load(diamondAddr, bytes32(0)), bytes32(0), "slot 0 is left to inherited state");
+    }
 }
 
 interface INonExistent {

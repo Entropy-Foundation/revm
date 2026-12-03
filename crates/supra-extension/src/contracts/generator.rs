@@ -676,7 +676,7 @@ mod tests {
             ),
             (
                 "ConfigFacet",
-                b256!("e010e0bcd55e84409699341673d0bd6d4a21ba147b782a64f388735571f91f04"),
+                b256!("1808f56769887c1ae0e0bc0112b1c6e87c97e962c4536f322b2dfc6c6f399bc0"),
             ),
             (
                 "CoreFacet",

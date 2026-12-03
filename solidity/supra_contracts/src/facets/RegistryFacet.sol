@@ -28,7 +28,9 @@ contract RegistryFacet is IRegistryFacet, IFacetSelectors {
     /// @param _maxGasAmount Maximum amount of gas for the automation task.
     /// @param _gasPriceCap Maximum gas willing to pay for the task.
     /// @param _automationFeeCapForCycle Maximum automation fee for a cycle to be paid ever.
-    /// @param _priority Priority for the task. 0 for default priority.
+    /// @param _priority Not applied to a user task: a user task's priority is always its task index,
+    ///        the default priority, whatever value is passed. User-chosen priority is supported
+    ///        only for system tasks (`registerSystemTask`).
     /// @param _auxData Auxiliary data to be passed.
     function register(
         bytes memory _payloadTx,
@@ -74,7 +76,7 @@ contract RegistryFacet is IRegistryFacet, IFacetSelectors {
     /// @param _predicate Payload for predicate of the task.
     /// @param _expiryTime Time after which the task gets expired.
     /// @param _maxGasAmount Maximum amount of gas for the automation task.
-    /// @param _priority Priority for the task. 0 for default priority.
+    /// @param _priority Priority for the task. 0 selects the default priority, the task's index.
     /// @param _auxData Auxiliary data to be passed.
     function registerSystemTask(
         bytes memory _payloadTx,

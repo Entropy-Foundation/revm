@@ -136,9 +136,14 @@ contract DiamondInit is Initializable {
         // initial capacity is accepted rather than refused because the registry's own gas
         // benchmarks deploy above it (MonitorCycleEndGas.t.sol scans up to 4,000 tasks) and
         // cannot raise the capacity after genesis without a cycle boundary changing what they
-        // measure. Only the range checks apply here: the check against the
-        // per-transaction cap (LibCommon.requireRecordSizingFits) reads the gas config
-        // precompile, which does not serve a value when the registry is initialised.
+        // measure. Only the range checks apply here; the check against the per-transaction cap
+        // (LibCommon.requireRecordSizingFits) reads the gas config precompile and is not called.
+        // On chain the precompile serves the published gas config during the genesis
+        // transactions: the framework accepts an EVM genesis config only once the published gas
+        // schedule carries the EVM gas parameters, and smr-moonshot executes the genesis
+        // transactions with them. The Forge fixtures (BaseDiamondTest) install the precompile only
+        // after the diamond is deployed, and this repository's genesis execution tests
+        // (crates/ee-tests) run without it, so initialisation must not depend on it.
         uint256 initialCapacity = uint256(_params.taskCapacity) + uint256(_params.sysTaskCapacity);
         uint32 maxCapacity = LibCommon.RECORD_GAS_BENCHMARK_CAPACITY;
         // A sum of two uint16 capacities fits a uint32.

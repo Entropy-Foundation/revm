@@ -54,19 +54,47 @@ abstract contract GovSubmitAction is Script {
     /// different submission landing first would misattribute the index.
     function submit(address _to, uint256 _value, bytes memory _data) internal {
         IMultiSignatureWallet wallet = IMultiSignatureWallet(multisigWalletAddr);
-        bytes32 contentHash = wallet.hashTransactionContent(_to, _value, _data);
 
         console.log("Submitting governance action:");
         console.log("  to: ", _to);
         console.log("  value: ", _value);
         console.log("  data: ");
         console.logBytes(_data);
-        // Printed as a single line so it can be scraped from stdout; the hash is derived from
-        // this run's own intended action, not read back from the chain, so scraping it carries
-        // no risk of picking up someone else's submission.
-        console.log(string.concat("TxnContentHash: ", vm.toString(contentHash)));
+        logContentHash(wallet.hashTransactionContent(_to, _value, _data));
 
         wallet.submitTransaction(_to, _value, timeout, _data);
+    }
+
+    /// @dev Broadcasts the submission of this action's call (`actionCall`) to the wallet. Each
+    /// action's `run` calls it after its own checks of the chain state.
+    function submitActionCall() internal {
+        vm.startBroadcast();
+        (address to, bytes memory data) = actionCall();
+        submit(to, 0, data);
+        vm.stopBroadcast();
+    }
+
+    /// @dev The call this action submits through the wallet: its target and calldata, built from
+    /// the inputs setUp() read. Every action submits it with zero value. `run` submits it and
+    /// `digest` hashes it, so the two cannot describe different calls.
+    function actionCall() internal view virtual returns (address to, bytes memory data);
+
+    /// @dev Prints the content hash of the call this action would submit, without checking the
+    /// chain state or submitting anything. submit_governance_action.sh runs it, as
+    /// `forge script GovActions.s.sol:<action> --sig "digest()"`, before resuming a pending
+    /// transaction, and resumes only if the wallet holds this hash at the given index, so that
+    /// the confirmations go to the action named on its command line.
+    function digest() public view returns (bytes32 contentHash) {
+        (address to, bytes memory data) = actionCall();
+        contentHash = IMultiSignatureWallet(multisigWalletAddr).hashTransactionContent(to, 0, data);
+        logContentHash(contentHash);
+    }
+
+    /// @dev Prints `_contentHash` as a single `TxnContentHash: 0x...` line, the form
+    /// submit_governance_action.sh reads from stdout. The hash is derived from this run's own
+    /// inputs, not read back from the chain.
+    function logContentHash(bytes32 _contentHash) private pure {
+        console.log(string.concat("TxnContentHash: ", vm.toString(_contentHash)));
     }
 }
 
@@ -95,12 +123,11 @@ contract InitializeCycleMonitoring is GovSubmitAction {
     function run() public {
         checkRegistrable();
 
-        vm.startBroadcast();
+        submitActionCall();
+    }
 
-        bytes memory data = abi.encodeCall(IBlockMeta.register, (registry, selector, selectorGasLimit));
-        submit(blockMetadata, 0, data);
-
-        vm.stopBroadcast();
+    function actionCall() internal view override returns (address, bytes memory) {
+        return (blockMetadata, abi.encodeCall(IBlockMeta.register, (registry, selector, selectorGasLimit)));
     }
 
     /// @dev Reverts, with the reason BlockMeta.register would give, when the registration this
@@ -170,12 +197,11 @@ contract AuthorizeAccount is GovSubmitAction {
             "AccountToAuthorize has code but does not declare IAutomationTaskOwner, so the registry refuses it as a task owner"
         );
 
-        vm.startBroadcast();
+        submitActionCall();
+    }
 
-        bytes memory data = abi.encodeCall(IConfigFacet.grantAuthorization, (account));
-        submit(automationRegistry, 0, data);
-
-        vm.stopBroadcast();
+    function actionCall() internal view override returns (address, bytes memory) {
+        return (automationRegistry, abi.encodeCall(IConfigFacet.grantAuthorization, (account)));
     }
 }
 
@@ -199,13 +225,13 @@ contract EnableDisableAutomation is GovSubmitAction {
         console.log("Automation enabled: ", enabled);
         require(enabled != enable, "Automation is already in the requested state");
 
-        vm.startBroadcast();
+        submitActionCall();
+    }
 
+    function actionCall() internal view override returns (address, bytes memory) {
         bytes memory data =
             enable ? abi.encodeCall(ICoreFacet.enableAutomation, ()) : abi.encodeCall(ICoreFacet.disableAutomation, ());
-        submit(automationRegistry, 0, data);
-
-        vm.stopBroadcast();
+        return (automationRegistry, data);
     }
 }
 
