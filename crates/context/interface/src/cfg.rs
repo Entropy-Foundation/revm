@@ -1,8 +1,131 @@
 //! Configuration for the EVM. Containing [`SpecId`].
+
+pub mod gas;
+pub mod gas_params;
+
+pub use gas_params::{GasId, GasParams};
+
 use auto_impl::auto_impl;
-use core::fmt::Debug;
-use core::hash::Hash;
+use core::{fmt::Debug, hash::Hash};
 use primitives::{hardfork::SpecId, Address, TxKind, U256};
+
+/// Describes execution context of the transaction.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
+pub enum ExecutionMode {
+    #[default]
+    /// Executing user submitted transaction.
+    User,
+    /// Executing automated transaction.
+    Automated,
+    /// Executing governance sponsored automated transaction.
+    AutomatedGasless,
+    /// Executing an automation task's predicate.
+    ///
+    /// The run is always discarded, and it fails if it leaves a lasting change to an account or
+    /// to storage: a storage write, a nonce, code or non-zero balance change, an account created
+    /// or self-destructed. Changes made inside a frame that reverted are undone with that frame
+    /// and do not count. Transient storage writes, logs and account or storage warming are
+    /// permitted; they last only until the end of the transaction, and the run discards them.
+    /// See `Handler::execution_result` and `JournalTr::has_state_mutations`.
+    ReadOnly,
+    /// Executing governance native transaction.
+    System,
+    /// When transactions are executed in genesis mode.
+    Genesis,
+}
+
+impl ExecutionMode {
+    /// Returns true if the transaction pays for its gas.
+    ///
+    /// A transaction in a mode that returns false pays no fee: no fee is deducted from the
+    /// caller's balance and none is reimbursed, the block beneficiary is not rewarded, and the
+    /// EIP-7623 calldata floor does not apply.
+    ///
+    /// Run through `Handler::run`, such a transaction otherwise has its gas accounted for as in
+    /// any other mode, the EIP-3529 refund cap included. Run through `Handler::run_system_call`,
+    /// as a [`ExecutionMode::System`] transaction is by the Supra node, it skips post-execution,
+    /// and its result reports the gas spent less the refund the execution accumulated, uncapped.
+    pub const fn charges_gas(&self) -> bool {
+        match self {
+            ExecutionMode::User | ExecutionMode::Automated => true,
+            ExecutionMode::AutomatedGasless
+            | ExecutionMode::System
+            | ExecutionMode::Genesis
+            | ExecutionMode::ReadOnly => false,
+        }
+    }
+
+    /// Returns true if the transaction's nonce is checked against its sender's nonce, and the
+    /// sender's nonce is incremented.
+    ///
+    /// Only [`ExecutionMode::User`] and [`ExecutionMode::Genesis`] transactions are sequenced by
+    /// the sender's nonce. Transactions in the other modes are built by the node, and the node
+    /// selects the execution mode from the transaction's type:
+    /// - [`ExecutionMode::Automated`] and [`ExecutionMode::AutomatedGasless`] run a task of the
+    ///   automation registry. The node builds the task's transaction anew in every block in which
+    ///   the task's predicate holds, so the same task runs repeatedly against the same sender
+    ///   nonce. Each run is identified by its transaction hash, which the node computes over the
+    ///   whole transaction, including the height of the block it runs in.
+    /// - [`ExecutionMode::ReadOnly`] runs a task's predicate, and its changes are discarded.
+    /// - [`ExecutionMode::System`] transactions are sent by `VM_SIGNER` or by the EIP-2935 system
+    ///   address, and are not sequenced by the sender's nonce: the node builds them for the block
+    ///   it executes. `VM_SIGNER` also deploys the genesis contracts, and its nonce advances in
+    ///   [`ExecutionMode::Genesis`].
+    ///
+    /// Replay protection for the modes that return false is the node's responsibility: revm
+    /// executes the transaction it is given in the mode it is given.
+    pub const fn updates_nonce(&self) -> bool {
+        matches!(self, ExecutionMode::User | ExecutionMode::Genesis)
+    }
+
+    /// Returns true if the execution context is for governance native transaction
+    pub const fn is_system(&self) -> bool {
+        matches!(self, ExecutionMode::System)
+    }
+
+    /// Returns true if the execution context is for governance genesis transaction
+    pub const fn is_genesis(&self) -> bool {
+        matches!(self, ExecutionMode::Genesis)
+    }
+
+    /// Returns true if the execution context is configured for read-only execution, which leaves
+    /// no lasting change to accounts or storage. See [`ExecutionMode::ReadOnly`] for what is
+    /// permitted.
+    pub const fn is_read_only(&self) -> bool {
+        matches!(self, ExecutionMode::ReadOnly)
+    }
+
+    /// Returns true if EIP-3607 is applied to the transaction's sender, i.e. a sender whose code is
+    /// neither empty nor an EIP-7702 delegation designation is refused.
+    ///
+    /// EIP-3607 refuses a signed transaction whose sender has code. Only a [`ExecutionMode::User`]
+    /// transaction is signed by its sender. In every other mode the node builds the transaction
+    /// and its sender from chain state rather than from a signature:
+    /// - [`ExecutionMode::Automated`] and [`ExecutionMode::AutomatedGasless`] run a registered
+    ///   automation task with its owner as sender. The owner is the account that registered the
+    ///   task, and may be a contract. The transaction is a call from the owner to the task's
+    ///   target, so the owner's code runs only if that call reaches the owner.
+    /// - [`ExecutionMode::ReadOnly`] runs an automation task's predicate with the same sender. Its
+    ///   state changes are discarded.
+    /// - [`ExecutionMode::Genesis`] deploys the genesis contracts.
+    /// - [`ExecutionMode::System`] transactions are sent by the VM signer or by the EIP-2935 system
+    ///   address, the only senders `Handler::validate_caller` admits there, and neither has code.
+    ///
+    /// The EIP-7702 delegation exemption applies in every mode. The `disable_eip3607` option of the
+    /// EVM configuration, where it is compiled in, disables the rule for a `User` transaction too.
+    pub const fn enforces_eip3607(&self) -> bool {
+        matches!(self, ExecutionMode::User)
+    }
+
+    /// Contract creation is supported only in user and genesis execution modes.
+    /// In Automation*, System mode contract deployment is not supported, as nonce update is not
+    /// expected in these 2 modes.
+    /// [`ExecutionMode::ReadOnly`] permits no lasting state change, and creating a contract is one.
+    pub const fn supports_contract_creation(&self) -> bool {
+        matches!(self, ExecutionMode::User | ExecutionMode::Genesis)
+    }
+}
 
 /// Configuration for the EVM.
 #[auto_impl(&, &mut, Box, Arc)]
@@ -62,8 +185,47 @@ pub trait Cfg {
     /// Returns whether the priority fee check is disabled.
     fn is_priority_fee_check_disabled(&self) -> bool;
 
+    /// Returns whether the automation mode is enabled.
+    fn execution_mode(&self) -> &ExecutionMode;
     /// Returns whether the fee charge is disabled.
     fn is_fee_charge_disabled(&self) -> bool;
+
+    /// Returns whether EIP-7708 (ETH transfers emit logs) is disabled.
+    fn is_eip7708_disabled(&self) -> bool;
+
+    /// Returns whether the EIP-8246 delayed clearing of self-destructed accounts is disabled.
+    ///
+    /// When enabled, revm tracks all self-destructed addresses and, at the end of the
+    /// transaction, clears the code, storage and nonce of any that still have a remaining
+    /// balance while preserving the balance ([EIP-8246]). This can be disabled for performance
+    /// reasons as it requires storing and iterating over all self-destructed accounts. When
+    /// disabled, this clearing can be done outside of revm when applying accounts to database
+    /// state.
+    ///
+    /// [EIP-8246]: https://eips.ethereum.org/EIPS/eip-8246
+    fn is_eip8246_delayed_clear_disabled(&self) -> bool;
+
+    /// Returns the limit in bytes for the memory buffer.
+    fn memory_limit(&self) -> u64;
+
+    /// Returns the gas params for the EVM.
+    fn gas_params(&self) -> &GasParams;
+
+    /// Returns whether EIP-8037 (Amsterdam) state creation gas cost increase is enabled.
+    ///
+    /// When enabled, storage creation gas is tracked separately from regular gas
+    /// via the reservoir model. EIP-8037 specifies concrete gas values based on
+    /// `cost_per_state_byte` and adds a hash cost for deployed bytecode.
+    fn is_amsterdam_eip8037_enabled(&self) -> bool;
+
+    /// Returns whether EIP-2780 (Amsterdam) reduced intrinsic transaction gas
+    /// is enabled.
+    ///
+    /// When enabled, the legacy `21,000` intrinsic base is replaced with the
+    /// decomposed `TX_BASE_COST + to-based + value-based` model and top-level
+    /// execution charges are applied for empty recipients with value and
+    /// EIP-7702-delegated recipients.
+    fn is_amsterdam_eip2780_enabled(&self) -> bool;
 }
 
 /// What bytecode analysis to perform
@@ -97,4 +259,25 @@ pub enum CreateScheme {
         /// Custom contract creation address.
         address: Address,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ExecutionMode;
+
+    /// EIP-3607 is applied to `User` transactions only (#4469).
+    #[test]
+    fn eip3607_is_enforced_only_in_user_mode() {
+        let modes = [
+            (ExecutionMode::User, true),
+            (ExecutionMode::Automated, false),
+            (ExecutionMode::AutomatedGasless, false),
+            (ExecutionMode::ReadOnly, false),
+            (ExecutionMode::System, false),
+            (ExecutionMode::Genesis, false),
+        ];
+        for (mode, expected) in modes {
+            assert_eq!(mode.enforces_eip3607(), expected, "{mode:?}");
+        }
+    }
 }

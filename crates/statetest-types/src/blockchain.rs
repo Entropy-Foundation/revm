@@ -4,11 +4,10 @@
 //! from the Ethereum test suite.
 
 use crate::{deserialize_maybe_empty, AccountInfo, TestAuthorization};
-use revm::{
-    context::{transaction::AccessList, BlockEnv, TxEnv},
-    context_interface::block::BlobExcessGasAndPrice,
-    primitives::{Address, Bytes, FixedBytes, TxKind, B256, U256},
-};
+use alloy_eip7928::BlockAccessList;
+use context::{transaction::AccessList, BlockEnv, TxEnv};
+use context_interface::block::BlobExcessGasAndPrice;
+use primitives::{Address, Bytes, FixedBytes, TxKind, B256, U256};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -90,6 +89,8 @@ pub struct BlockHeader {
     pub requests_hash: Option<B256>,
     /// Target blobs per block (EIP-4844 related)
     pub target_blobs_per_block: Option<U256>,
+    /// Slot number (EIP-7843)
+    pub slot_number: Option<U256>,
 }
 
 /// Block structure containing header and transactions
@@ -108,6 +109,12 @@ pub struct Block {
     pub uncle_headers: Option<Vec<BlockHeader>>,
     /// Withdrawals in the block (post-Shanghai)
     pub withdrawals: Option<Vec<Withdrawal>>,
+    /// Block access list
+    pub block_access_list: Option<BlockAccessList>,
+    /// Withdrawal requests (EIP-7002)
+    pub withdrawal_requests: Option<Vec<WithdrawalRequest>>,
+    /// Consolidation requests (EIP-7251)
+    pub consolidation_requests: Option<Vec<ConsolidationRequest>>,
 }
 
 /// Transaction structure
@@ -171,6 +178,34 @@ pub struct Withdrawal {
     pub amount: U256,
 }
 
+/// Withdrawal request structure (EIP-7002)
+///
+/// Represents an execution layer triggerable withdrawal request.
+#[derive(Debug, PartialEq, Eq, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct WithdrawalRequest {
+    /// Address of the source of the exit
+    pub source_address: Address,
+    /// Validator public key (48 bytes)
+    pub validator_pubkey: FixedBytes<48>,
+    /// Amount of withdrawn ether in gwei
+    pub amount: U256,
+}
+
+/// Consolidation request structure (EIP-7251)
+///
+/// Represents a consolidation request for validator consolidation.
+#[derive(Debug, PartialEq, Eq, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsolidationRequest {
+    /// Source address
+    pub source_address: Address,
+    /// Source public key (48 bytes)
+    pub source_pubkey: FixedBytes<48>,
+    /// Target public key (48 bytes)
+    pub target_pubkey: FixedBytes<48>,
+}
+
 /// Ethereum blockchain test data state
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Default)]
 pub struct State(pub BTreeMap<Address, Account>);
@@ -227,8 +262,10 @@ pub enum ForkSpec {
     /// Homestead to Tangerine
     HomesteadToEIP150At5,
     /// Tangerine
+    #[serde(alias = "TangerineWhistle")]
     EIP150,
     /// Spurious Dragon
+    #[serde(alias = "SpuriousDragon")]
     EIP158,
     /// Spurious Dragon to Byzantium
     EIP158ToByzantiumAt5,
@@ -280,6 +317,10 @@ pub enum ForkSpec {
     Osaka,
     /// BPO1 to BPO2 transition
     BPO1ToBPO2AtTime15k,
+    /// BPO2 to Amsterdam transition
+    BPO2ToAmsterdamAtTime15k,
+    /// Amsterdam
+    Amsterdam,
 }
 
 /// Possible seal engines
@@ -311,13 +352,18 @@ impl BlockHeader {
                 None
             },
             blob_excess_gas_and_price,
+            slot_num: self
+                .slot_number
+                .unwrap_or_default()
+                .try_into()
+                .unwrap_or(u64::MAX),
         }
     }
 }
 
 impl Transaction {
     /// Convert Transaction to TxEnv
-    /// Note: The 'to' and 'sender' fields need to be provided separately in the reth model
+    /// Note: The 'to' and 'sender' fields need to be provided separately in TxEnv
     pub fn to_tx_env(&self) -> Result<TxEnv, String> {
         // Determine transaction type
         let tx_type = self.transaction_type.map(|t| t.to::<u8>()).unwrap_or(0);
@@ -407,7 +453,7 @@ impl BlockchainTestCase {
 
 #[cfg(test)]
 mod test {
-    use revm::primitives::address;
+    use primitives::address;
 
     use super::*;
 
@@ -437,7 +483,7 @@ mod test {
         let result: Result<BlockchainTest, _> = serde_json::from_str(SAMPLE);
 
         // Note: The test may fail because the sample JSON has a different structure
-        // than what reth expects (e.g., network is a string instead of ForkSpec enum)
+        // than the expected format (e.g., network is a string instead of ForkSpec enum)
         // This is expected as the formats differ slightly
         if let Err(e) = result {
             println!("Expected deserialization error due to format differences: {e}");
@@ -470,6 +516,7 @@ mod test {
             ),
             ("\"Osaka\"", ForkSpec::Osaka),
             ("\"BPO1ToBPO2AtTime15k\"", ForkSpec::BPO1ToBPO2AtTime15k),
+            ("\"Amsterdam\"", ForkSpec::Amsterdam),
         ];
 
         for (json, expected) in fork_specs {
@@ -481,7 +528,7 @@ mod test {
     #[test]
     fn test_transaction_conversion() {
         use crate::blockchain::Transaction;
-        use revm::primitives::{Bytes, U256};
+        use primitives::{Bytes, U256};
 
         let tx = Transaction {
             transaction_type: Some(U256::from(0)),

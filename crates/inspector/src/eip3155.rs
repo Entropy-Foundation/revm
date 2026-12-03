@@ -1,5 +1,4 @@
-use crate::inspectors::GasInspector;
-use crate::Inspector;
+use crate::{inspectors::GasInspector, Inspector};
 use context::{Cfg, ContextTr, JournalTr, Transaction};
 use interpreter::{
     interpreter_types::{Jumps, LoopControl, MemoryTr, StackTr},
@@ -21,6 +20,8 @@ pub struct TracerEip3155 {
     pc: u64,
     opcode: u8,
     gas: u64,
+    reservoir: u64,
+    state_gas: u64,
     refunded: i64,
     mem_size: usize,
     include_memory: bool,
@@ -36,6 +37,8 @@ impl std::fmt::Debug for TracerEip3155 {
             .field("pc", &self.pc)
             .field("opcode", &self.opcode)
             .field("gas", &self.gas)
+            .field("reservoir", &self.reservoir)
+            .field("state_gas", &self.state_gas)
             .field("refunded", &self.refunded)
             .field("mem_size", &self.mem_size)
             .field("include_memory", &self.include_memory)
@@ -62,6 +65,12 @@ struct Output<'a> {
     /// Gas left before executing this operation
     #[serde(serialize_with = "serde_hex_u64")]
     gas: u64,
+    /// State gas reservoir (EIP-8037)
+    #[serde(serialize_with = "serde_hex_u64")]
+    reservoir: u64,
+    /// State gas spent (EIP-8037)
+    #[serde(serialize_with = "serde_hex_u64")]
+    state_gas: u64,
     /// Gas cost of this operation
     #[serde(serialize_with = "serde_hex_u64")]
     gas_cost: u64,
@@ -139,6 +148,8 @@ impl TracerEip3155 {
             pc: 0,
             opcode: 0,
             gas: 0,
+            reservoir: 0,
+            state_gas: 0,
             refunded: 0,
             mem_size: 0,
         }
@@ -150,13 +161,13 @@ impl TracerEip3155 {
     }
 
     /// Don't include a summary at the end of the trace
-    pub fn without_summary(mut self) -> Self {
+    pub const fn without_summary(mut self) -> Self {
         self.print_summary = false;
         self
     }
 
     /// Include a memory field for each step. This significantly increases processing time and output size.
-    pub fn with_memory(mut self) -> Self {
+    pub const fn with_memory(mut self) -> Self {
         self.include_memory = true;
         self
     }
@@ -171,6 +182,8 @@ impl TracerEip3155 {
             pc,
             opcode,
             gas,
+            reservoir,
+            state_gas,
             refunded,
             mem_size,
             ..
@@ -180,6 +193,8 @@ impl TracerEip3155 {
         *pc = 0;
         *opcode = 0;
         *gas = 0;
+        *reservoir = 0;
+        *state_gas = 0;
         *refunded = 0;
         *mem_size = 0;
     }
@@ -230,7 +245,7 @@ where
         self.stack.clear();
         interp.stack.clone_into(&mut self.stack);
         self.memory = if self.include_memory {
-            Some(hex::encode_prefixed(
+            Some(hex::encode_prefixed::<&[u8]>(
                 interp.memory.slice(0..interp.memory.size()).as_ref(),
             ))
         } else {
@@ -240,6 +255,11 @@ where
         self.opcode = interp.bytecode.opcode();
         self.mem_size = interp.memory.size();
         self.gas = interp.gas.remaining();
+        self.reservoir = interp.gas.reservoir();
+        // Clamp to 0: EIP-8037 allows state_gas_spent to briefly go negative
+        // within a child frame (0→x→0 restoration); the tracer exposes it as a
+        // u64 counter.
+        self.state_gas = interp.gas.state_gas_spent().max(0) as u64;
         self.refunded = interp.gas.refunded();
     }
 
@@ -249,6 +269,8 @@ where
             pc: self.pc,
             op: self.opcode,
             gas: self.gas,
+            reservoir: self.reservoir,
+            state_gas: self.state_gas,
             gas_cost: self.gas_inspector.last_gas_cost(),
             stack: &self.stack,
             depth: context.journal_mut().depth() as u64,

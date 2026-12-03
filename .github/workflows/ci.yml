@@ -6,49 +6,48 @@ concurrency:
 
 on:
   push:
-    branches: [main, "release/**"]
+    branches: [main, "release/**", "feature/**"]
   pull_request:
-    branches: [main, "release/**"]
+    branches: [main, "release/**", "feature/**"]
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   test:
-    name: test ${{ matrix.rust }} ${{ matrix.flags }}
+    name: test ${{ matrix.flags }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        rust: ["1.88", "stable", "nightly"]
         flags: ["--no-default-features", "", "--all-features"]
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: ${{ matrix.rust }}
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace ${{ matrix.flags }}
 
   check-no-std:
-    name: check no_std ${{ matrix.target }} ${{ matrix.features }}
+    name: check no_std ${{ matrix.features }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        target: ["riscv32imac-unknown-none-elf", "riscv64imac-unknown-none-elf"]
         features: [""]
     steps:
       - uses: actions/checkout@v5
+        with:
+          submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: riscv32imac-unknown-none-elf
       - run: |
-          cargo check --target ${{ matrix.target }} --no-default-features --features=${{ matrix.features }}
-          cargo check --target ${{ matrix.target }} -p op-revm --no-default-features --features=${{ matrix.features }}
-          cargo check --target ${{ matrix.target }} -p revm-database --no-default-features
+          cargo check --target riscv32imac-unknown-none-elf --no-default-features --features=${{ matrix.features }}
+          cargo check --target riscv32imac-unknown-none-elf -p revm-database --no-default-features
 
   check:
     name: check ${{ matrix.features }}
@@ -57,9 +56,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        features: ["", "serde", "std", "std,map-foldhash"]
+        features: ["", "serde", "std", "std,map-foldhash", "account-ext", "account-ext,serde"]
     steps:
       - uses: actions/checkout@v5
+        with:
+          submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --no-default-features -p revm --features=${{ matrix.features }}
 
@@ -69,6 +70,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
+        with:
+          submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@cargo-hack
       - uses: Swatinem/rust-cache@v2
@@ -83,9 +86,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
       - run: cargo clippy --workspace --all-targets --all-features
         env:
           RUSTFLAGS: -Dwarnings
@@ -96,6 +99,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
+        with:
+          submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rust-docs
@@ -109,16 +114,90 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
+        with:
+          submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
       - run: cargo fmt --all --check
+
+  forge-tests:
+    name: forge-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - name: Install forge
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: 1.5.1
+      - name: Build forge project
+        working-directory: ./solidity/supra_contracts
+        run: forge build
+      # Reads the ABIs forge build just wrote to out/; see the script's header for the rule.
+      - name: Check no event indexes a struct, array, string or bytes parameter
+        working-directory: ./solidity/supra_contracts
+        run: ./script/check_event_indexing.sh
+      - name: Run forge tests
+        working-directory: ./solidity/supra_contracts
+        run: forge test
+      # deploy_automation_registry.sh, submit_governance_action.sh and script/dotenv.sh, against
+      # stub forge and cast; see the test script's header.
+      - name: Run operator script tests
+        working-directory: ./solidity/supra_contracts
+        run: ./test/shell/operator_scripts_test.sh
+      - name: Run Deployed Bytecode Size Checks (Default Profile)
+        working-directory: ./solidity/supra_contracts
+        run: forge build --sizes
+      - name: Run Deployed Bytecode Size Checks (Production Profile)
+        working-directory: ./solidity/supra_contracts
+        run: FOUNDRY_PROFILE=production forge build --sizes
+
+  # The operator scripts must run under macOS's /bin/bash, which is bash 3.2. The same tests as
+  # in forge-tests (stub forge and cast, so neither is installed), with the scripts run by it.
+  operator-scripts-macos:
+    name: operator scripts (macOS /bin/bash 3.2)
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check that /bin/bash is bash 3.2
+        run: /bin/bash -c '[[ "${BASH_VERSION}" == 3.2.* ]] || { echo "/bin/bash is ${BASH_VERSION}, not 3.2" >&2; exit 1; }'
+      - name: Run operator script tests under /bin/bash
+        working-directory: ./solidity/supra_contracts
+        env:
+          TEST_BASH: /bin/bash
+        run: /bin/bash ./test/shell/operator_scripts_test.sh
+
+  genesis-bytecode-checks:
+    name: genesis bytecode checks (release profile)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      # select_foundry_profile (build_utils_impl.rs) only selects
+      # [profile.production] for a --release build; the default `cargo test`
+      # matrix above always runs under the dev profile, so it never exercises
+      # production's settings. genesis_contract_bytecode_matches_expected_hashes
+      # (crates/supra-extension/src/contracts/generator.rs) must run here to
+      # check the bytecode genesis deployments actually use. The build itself
+      # also enforces the EIP-170 deployed-size limit as a side effect (see
+      # load_contracts_bytecode in build_utils_impl.rs).
+      - run: cargo test --release -p revm-supra-extension genesis_contract
 
   feature-propagation:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
+        with:
+          submodules: recursive
       - name: run zepter
         run: |
           cargo install zepter -f --locked
@@ -130,4 +209,6 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
+        with:
+          submodules: recursive
       - uses: crate-ci/typos@v1

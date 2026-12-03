@@ -1,7 +1,4 @@
-use std::borrow::Cow;
-use std::fmt;
-
-use primitives::{address, Address};
+use std::{borrow::Cow, fmt};
 
 use crate::{Precompile, PrecompileSpecId};
 
@@ -45,6 +42,8 @@ pub enum PrecompileId {
     Bls12MapFp2ToGp2,
     /// ECDSA signature verification over the secp256r1 elliptic curve (also known as P-256 or prime256v1).
     P256Verify,
+    /// Transaction hash precompile.
+    TxHash,
     /// Custom precompile identifier.
     Custom(Cow<'static, str>),
 }
@@ -56,32 +55,6 @@ impl PrecompileId {
         I: Into<Cow<'static, str>>,
     {
         Self::Custom(id.into())
-    }
-
-    /// Returns the mainnet address for the precompile.
-    pub fn mainnet_address(&self) -> Option<Address> {
-        let address = match self {
-            Self::EcRec => address!("0x0000000000000000000000000000000000000001"),
-            Self::Sha256 => address!("0x0000000000000000000000000000000000000002"),
-            Self::Ripemd160 => address!("0x0000000000000000000000000000000000000003"),
-            Self::Identity => address!("0x0000000000000000000000000000000000000004"),
-            Self::ModExp => address!("0x0000000000000000000000000000000000000005"),
-            Self::Bn254Add => address!("0x0000000000000000000000000000000000000006"),
-            Self::Bn254Mul => address!("0x0000000000000000000000000000000000000007"),
-            Self::Bn254Pairing => address!("0x0000000000000000000000000000000000000008"),
-            Self::Blake2F => address!("0x0000000000000000000000000000000000000009"),
-            Self::KzgPointEvaluation => address!("0x000000000000000000000000000000000000000A"),
-            Self::Bls12G1Add => address!("0x000000000000000000000000000000000000000B"),
-            Self::Bls12G1Msm => address!("0x000000000000000000000000000000000000000C"),
-            Self::Bls12G2Add => address!("0x000000000000000000000000000000000000000D"),
-            Self::Bls12G2Msm => address!("0x000000000000000000000000000000000000000E"),
-            Self::Bls12Pairing => address!("0x000000000000000000000000000000000000000F"),
-            Self::Bls12MapFpToGp1 => address!("0x0000000000000000000000000000000000000010"),
-            Self::Bls12MapFp2ToGp2 => address!("0x0000000000000000000000000000000000000011"),
-            Self::P256Verify => address!("0x0000000000000000000000000000000000000012"),
-            Self::Custom(_) => return None,
-        };
-        Some(address)
     }
 
     /// Returns the name of the precompile as defined in EIP-7910.
@@ -105,6 +78,7 @@ impl PrecompileId {
             Self::Bls12MapFpToGp1 => "BLS12_MAP_FP_TO_G1",
             Self::Bls12MapFp2ToGp2 => "BLS12_MAP_FP2_TO_G2",
             Self::P256Verify => "P256VERIFY",
+            Self::TxHash => "TX_HASH",
             Self::Custom(a) => a.as_ref(),
         }
     }
@@ -174,6 +148,7 @@ impl PrecompileId {
                     crate::secp256r1::P256VERIFY_OSAKA
                 }
             }
+            Self::TxHash => crate::tx_hash::TX_HASH,
             Self::Custom(_) => return None,
         };
 
