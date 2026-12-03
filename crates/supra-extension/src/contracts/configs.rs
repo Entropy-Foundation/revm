@@ -63,13 +63,19 @@ use std::collections::HashSet;
 // stored as uint64[] packed four per slot (#4285). Each registration and the measured
 // `monitorCycleEnd` run as separate transactions, as on a chain, and `monitorCycleEnd` is
 // metered before refunds, the gas its `BlockMeta` registration has to grant. That same run's
-// `testMonitorCycleEndGas_BoundaryScan` binary-searches the exact safe ceiling: 2,656
-// live tasks stay under BLOCK_METADATA_GAS_LIMIT, 2,657 exceed it. `testMonitorCycleEndGas_BoundaryScan_ReverseSorted`
-// reports 2,657 for a fully reverse-sorted orderedTaskIds.)
-// That ceiling is for a list of live tasks only, which buildAliveOrderedTaskIds returns without
-// scanning. A list holding removed tasks is scanned entry by entry, fewer than 7C/3 entries at
-// capacity C (see above); extrapolating the 200-task churn figure linearly (not measured), a
-// capacity of about 1,070 tasks fits BLOCK_METADATA_GAS_LIMIT at that bound.
+// `testMonitorCycleEndGas_BoundaryScan` puts the most live tasks whose cycle end fits a direct
+// call with BLOCK_METADATA_GAS_LIMIT at 2,656; 2,657 exceed it.
+// `testMonitorCycleEndGas_BoundaryScan_ReverseSorted` reports 2,657 for a fully reverse-sorted
+// orderedTaskIds.)
+// A `BlockMeta` entry has less: it is registered with at most the single-entry budget, 16,228,524
+// gas (`BlockMeta.maxRegistrableGasLimit()` with no other entry registered), and the registry
+// diamond's DELEGATECALL to its facet keeps 1/64 of the gas it is called with. Registered with the
+// whole budget, `monitorCycleEnd`'s cycle end fits a capacity of up to 2,528 tasks when the list
+// holds only live tasks (2,529 fail), which buildAliveOrderedTaskIds returns without scanning, and
+// up to 1,056 when the list is at the scan bound (1,057 fail), a list holding removed tasks being
+// scanned entry by entry, fewer than 7C/3 entries at capacity C (see above). Measured by
+// smr-moonshot's `consensus/execution/benches/block_prologue_time.rs`, with the capacity split into
+// user and system tasks as 160 and 40 are (Entropy-Foundation/smr-moonshot#5366).
 // 200 is kept far below that ceiling deliberately, as buffer for other future
 // `BlockMeta::blockPrologue` entries and for the share of BLOCK_METADATA_GAS_LIMIT `BlockMeta`'s
 // registration checks keep for the forwarding rule and its own cost (`BlockMeta.maxRegistrableGasLimit`).
