@@ -14,15 +14,13 @@ interface IBlockMeta {
     error SelectorNotRegistered();
     /// @notice Thrown when a zero gas limit is supplied.
     error InvalidGasLimit();
-    /// @notice Thrown when the gas cap is zero or current total allocated gas is greater than 63/64 of the gas cap.
-    error InvalidGasCap();
-    /// @notice Thrown when the total allocated gas exceeds the block prologue gas cap taking into account 63/64 forwarding rule.
+    /// @notice Thrown when the entries' gas limits and reserves would not fit in the budget of the block-metadata
+    ///         transaction's gas limit, BLOCK_METADATA_GAS_LIMIT; see 'maxRegistrableGasLimit'.
     error GasCapExceeded();
     /// @notice Thrown when an empty execution array is provided to 'updateExecutionOrder'.
     error InvalidExecutionsLength();
-    /// @notice Thrown by 'renounceOwnership', which is always disabled on BlockMeta: the execution list,
-    ///         the gas cap and the upgrade authorisation are all owner-only, so the contract must always
-    ///         have an owner. Same error name as MultisigBeacon's, so both system contracts surface it alike.
+    /// @notice Thrown by 'renounceOwnership', which is always disabled on BlockMeta: the execution list
+    ///         and the upgrade authorisation are owner-only, so the contract must always have an owner. Same error name as MultisigBeacon's, so both system contracts surface it alike.
     error OwnershipRenunciationDisabled();
 
     /// @notice Emitted when a function selector is registered for per-block execution.
@@ -47,17 +45,13 @@ interface IBlockMeta {
     /// @notice Emitted when a per-block call to a registered function fails.
     /// @param targetContract Address of the target contract.
     /// @param selector Called function selector.
-    /// @param returndata Data returned by the failed call.
+    /// @param returndata The data returned by the failed call, cut to its first MAX_LOGGED_RETURN_DATA (128) bytes.
     event CallFailed(address indexed targetContract, bytes4 indexed selector, bytes returndata);
 
     /// @notice Emitted when a per-block call to a registered function succeeds.
     /// @param targetContract Address of the target contract.
     /// @param selector Called function selector.
     event CallSucceeded(address indexed targetContract, bytes4 indexed selector);
-
-    /// @notice Emitted when the block prologue gas cap is updated.
-    /// @param cap The new gas cap for the entire block prologue.
-    event BlockPrologueGasCapUpdated(uint64 indexed cap);
 
     /// @notice Registers a (target, selector) pair for per-block execution.
     /// @param _targetContract The target contract address.
@@ -78,10 +72,6 @@ interface IBlockMeta {
     /// @dev Each entry must be packed as [target(160) | selector(32) | gasLimit(64)].
     /// @param _executions Array of packed execution entries (target|selector|gasLimit) representing the new order.
     function updateExecutionOrder(uint256[] calldata _executions) external;
-
-    /// @notice Sets the total gas cap for the block prologue.
-    /// @param _cap The new total gas cap.
-    function setBlockPrologueGasCap(uint64 _cap) external;
 
     /// @notice Returns all registered (target, selector) pairs in execution order.
     /// @return targets Array of target contract addresses.
@@ -115,9 +105,12 @@ interface IBlockMeta {
     /// @return gasLimit Gas limit allocated for calls to this function.
     function getExecutionGasLimit(address _targetContract, bytes4 _selector) external view returns (uint64 gasLimit);
 
-    /// @notice Returns the total gas cap for the block prologue.
-    /// @return cap The total gas cap.
-    function blockPrologueGasCap() external view returns (uint64 cap);
+    /// @notice Returns the largest gas limit 'register' accepts for a new entry beside the current entries, or zero if
+    ///         the budget has no room for another entry.
+    /// @dev The entries' gas limits, ENTRY_GAS_RESERVE (BlockMeta) for each entry, and PROLOGUE_GAS_RESERVE once must
+    ///      fit in 3969/4096 (63/64 * 63/64) of BLOCK_METADATA_GAS_LIMIT, the block-metadata transaction's gas limit.
+    /// @return gasLimit The largest gas limit a registration can have.
+    function maxRegistrableGasLimit() external view returns (uint64 gasLimit);
 
     /// @notice Returns the sum of all per-entry gas limits currently registered.
     /// @return totalGas Total allocated gas.

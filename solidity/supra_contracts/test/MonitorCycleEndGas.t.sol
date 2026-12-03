@@ -146,7 +146,8 @@ contract MonitorCycleEndGasTest is BaseDiamondTest {
     ///      are captured faithfully — pauseGasMetering would zero those out.
     ///
     ///      The measured value includes the CALL into the registry as a cold call
-    ///      target and its return data copying, as blockPrologue's call to it does.
+    ///      target, as blockPrologue's call to it does, and the copying of its return data, which blockPrologue does
+    ///      not do.
     function _measureMonitorCycleEnd(address _diamond) internal returns (uint256 gasUsed) {
         // Warp to exactly the cycle boundary so the end condition triggers.
         (, uint64 startTime, uint64 durationSecs,) = ICoreViewFacet(_diamond).getCycleInfo();

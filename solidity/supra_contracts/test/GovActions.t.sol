@@ -104,8 +104,9 @@ contract UnexpectedRevertBlockMeta {
 }
 
 contract GovActionsTest is Test {
-    uint64 constant GAS_CAP = 16_777_216;
-    uint64 constant CALLABLE_CAP = (GAS_CAP * 63) / 64;
+    /// @dev BlockMeta.maxRegistrableGasLimit() with no entries: 63/64 * 63/64 of BLOCK_METADATA_GAS_LIMIT, less
+    ///      PROLOGUE_GAS_RESERVE and the entry's ENTRY_GAS_RESERVE.
+    uint64 constant FIRST_ENTRY_LIMIT = 16_228_524;
     uint64 constant SELECTOR_GAS_LIMIT = 9_000_000;
 
     MultiSignatureWallet wallet;
@@ -131,7 +132,7 @@ contract GovActionsTest is Test {
 
         // Owned by the wallet, as genesis deploys it.
         ERC1967Proxy blockMetaProxy = new ERC1967Proxy(
-            address(new BlockMeta()), abi.encodeCall(BlockMeta.initialize, (address(wallet), GAS_CAP))
+            address(new BlockMeta()), abi.encodeCall(BlockMeta.initialize, (address(wallet)))
         );
         blockMeta = BlockMeta(address(blockMetaProxy));
 
@@ -240,31 +241,34 @@ contract GovActionsTest is Test {
         }
     }
 
-    function test_acceptsALimitEqualToTheCallableShare() public {
-        cycleMonitoring(CALLABLE_CAP).run();
+    function test_acceptsTheLargestLimitBlockMetaAccepts() public {
+        assertEq(blockMeta.maxRegistrableGasLimit(), FIRST_ENTRY_LIMIT);
+        cycleMonitoring(FIRST_ENTRY_LIMIT).run();
         assertEq(wallet.txCount(), 1);
     }
 
-    function test_refusesALimitAboveTheCallableShare() public {
-        InitializeCycleMonitoringHarness script = cycleMonitoring(CALLABLE_CAP + 1);
-        vm.expectRevert(bytes("SelectorGasLimit exceeds the callable share of the block prologue gas cap"));
+    function test_refusesALimitAboveTheLargestBlockMetaAccepts() public {
+        InitializeCycleMonitoringHarness script = cycleMonitoring(FIRST_ENTRY_LIMIT + 1);
+        vm.expectRevert(bytes("SelectorGasLimit exceeds BlockMeta.maxRegistrableGasLimit()"));
         script.run();
         assertEq(wallet.txCount(), 0);
     }
 
-    /// @dev The bound covers every registered entry, not only this one: a limit that fits the cap
-    /// on its own is refused when other entries already hold part of it.
+    /// @dev The bound covers every registered entry, its gas limit and its reserve, not only this one:
+    /// a limit that fits the cap on its own is refused when another entry already holds part of it.
     function test_refusesALimitThatOtherEntriesLeaveNoRoomFor() public {
-        registerAsWallet(registry, Counter.increment.selector, CALLABLE_CAP - SELECTOR_GAS_LIMIT + 1);
+        uint64 otherEntry = FIRST_ENTRY_LIMIT - blockMeta.ENTRY_GAS_RESERVE() - SELECTOR_GAS_LIMIT + 1;
+        registerAsWallet(registry, Counter.increment.selector, otherEntry);
 
         InitializeCycleMonitoringHarness script = cycleMonitoring(SELECTOR_GAS_LIMIT);
-        vm.expectRevert(bytes("SelectorGasLimit exceeds the callable share of the block prologue gas cap"));
+        vm.expectRevert(bytes("SelectorGasLimit exceeds BlockMeta.maxRegistrableGasLimit()"));
         script.run();
         assertEq(wallet.txCount(), 0);
     }
 
     function test_acceptsALimitThatFitsBesideOtherEntries() public {
-        registerAsWallet(registry, Counter.increment.selector, CALLABLE_CAP - SELECTOR_GAS_LIMIT);
+        uint64 otherEntry = FIRST_ENTRY_LIMIT - blockMeta.ENTRY_GAS_RESERVE() - SELECTOR_GAS_LIMIT;
+        registerAsWallet(registry, Counter.increment.selector, otherEntry);
 
         cycleMonitoring(SELECTOR_GAS_LIMIT).run();
         assertEq(wallet.txCount(), 1);
@@ -309,7 +313,7 @@ contract GovActionsTest is Test {
     /// registration at execution.
     function test_refusesABlockMetaTheWalletDoesNotOwn() public {
         ERC1967Proxy otherProxy =
-            new ERC1967Proxy(address(new BlockMeta()), abi.encodeCall(BlockMeta.initialize, (address(this), GAS_CAP)));
+            new ERC1967Proxy(address(new BlockMeta()), abi.encodeCall(BlockMeta.initialize, (address(this))));
         InitializeCycleMonitoringHarness script = new InitializeCycleMonitoringHarness();
         script.configure(payable(address(wallet)), address(otherProxy), registry, SELECTOR_GAS_LIMIT);
 

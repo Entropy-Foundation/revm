@@ -41,3 +41,6 @@ mod eip8037;
 
 #[cfg(test)]
 mod diamond_ownership;
+
+#[cfg(test)]
+mod block_prologue_gas;

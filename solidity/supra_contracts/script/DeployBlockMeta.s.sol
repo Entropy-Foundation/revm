@@ -25,7 +25,7 @@ contract DeployBlockMeta is Script {
 
 
         // Deploy BlockMeta proxy
-        bytes memory initData = abi.encodeCall(BlockMeta.initialize, (owner, 1_000_000));
+        bytes memory initData = abi.encodeCall(BlockMeta.initialize, (owner));
         ERC1967Proxy proxy = new ERC1967Proxy(address(impl), initData);
         console.log("BlockMeta proxy deployed at: ", address(proxy));
 

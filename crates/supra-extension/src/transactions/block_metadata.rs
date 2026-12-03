@@ -12,11 +12,31 @@ use alloy_sol_types::SolCall;
 use context::transaction::{AccessList, SignedAuthorization};
 use context::TransactionType;
 use primitives::eip7825::TX_GAS_LIMIT_CAP;
+use primitives::hardfork::SpecId;
 use primitives::supra_constants::VM_SIGNER;
 use primitives::TxKind;
 
-/// Default Gas limit used for the block metadata transaction.
+/// Gas limit of every block-metadata transaction, [`Transaction::gas_limit`] of [`BlockMetadata`]: EIP-7825's
+/// per-transaction gas cap, 2^24.
+///
+/// `BlockMeta`'s registration checks budget against it (`BlockMeta.BLOCK_METADATA_GAS_LIMIT`), keeping the entries'
+/// gas limits and `blockPrologue()`'s own cost within it, so that `blockPrologue()` completes within this limit
+/// (Entropy-Foundation/smr-moonshot#5339).
+///
+/// That holds while this limit is at least `BlockMeta.BLOCK_METADATA_GAS_LIMIT`. The two are equal. A change to the
+/// limit that is not made at one block ships this constant first when raising it and `BlockMeta`'s when lowering it,
+/// and replay of earlier blocks selects this constant by height, feature flag or EVM spec.
 pub const DEFAULT_BLOCK_METADATA_GAS_LIMIT: u64 = TX_GAS_LIMIT_CAP;
+
+/// The EVM specs under whose gas schedules `BlockMeta.ENTRY_GAS_RESERVE` and
+/// `BlockMeta.PROLOGUE_GAS_RESERVE` were measured, and which `crates/ee-tests/src/block_prologue_gas.rs`
+/// runs `blockPrologue()` under. The reserves bound `blockPrologue()`'s own gas only under these
+/// specs (Entropy-Foundation/smr-moonshot#5339).
+///
+/// Adding a spec to this list is re-measuring under it: run that test with the spec added, and
+/// raise the reserves in `BlockMeta` if its figures no longer fit them. smr-moonshot checks that
+/// every spec its on-chain spec codes admit is on this list.
+pub const BLOCK_PROLOGUE_GAS_MEASURED_SPECS: &[SpecId] = &[SpecId::PRAGUE, SpecId::OSAKA];
 
 /// EVM system transaction generated based on the block sent for execution.
 /// Will trigger `BlockMeta::block_prologue` supra-evm SC API execution to meet
@@ -43,9 +63,6 @@ pub struct BlockMetadata {
     /// An unlimited size byte array specifying the
     /// input data of the message call.
     input: Bytes,
-    /// Gas limit for this transaction, resolved from `BlockMeta.blockPrologueGasCap`.
-    #[cfg_attr(feature = "serde", serde(with = "alloy_serde::quantity"))]
-    gas_limit: u64,
     /// Gas limit of the block, the value the `GASLIMIT` opcode returns while the block executes.
     #[cfg_attr(feature = "serde", serde(with = "alloy_serde::quantity"))]
     block_gas_limit: u64,
@@ -121,9 +138,10 @@ impl Transaction for BlockMetadata {
         self.height
     }
 
+    /// [`DEFAULT_BLOCK_METADATA_GAS_LIMIT`] for every block-metadata transaction.
     #[inline]
     fn gas_limit(&self) -> u64 {
-        self.gas_limit
+        DEFAULT_BLOCK_METADATA_GAS_LIMIT
     }
 
     /// `Some(0)`: a block-metadata transaction is a gasless system transaction with a fixed price of
@@ -225,7 +243,6 @@ pub struct BlockMetadataBuilder {
     block_hash: Option<B256>,
     timestamp: Option<U256>,
     chain_id: Option<ChainId>,
-    gas_limit: Option<u64>,
     block_gas_limit: Option<u64>,
     base_fee_per_gas: Option<u64>,
 }
@@ -239,7 +256,6 @@ impl BlockMetadataBuilder {
             block_hash: None,
             timestamp: None,
             chain_id: None,
-            gas_limit: None,
             block_gas_limit: None,
             base_fee_per_gas: None,
         }
@@ -269,11 +285,6 @@ impl BlockMetadataBuilder {
         self
     }
 
-    pub const fn gas_limit(mut self, gas_limit: u64) -> Self {
-        self.gas_limit = Some(gas_limit);
-        self
-    }
-
     pub const fn block_gas_limit(mut self, block_gas_limit: u64) -> Self {
         self.block_gas_limit = Some(block_gas_limit);
         self
@@ -291,7 +302,6 @@ impl BlockMetadataBuilder {
             block_hash,
             timestamp,
             chain_id,
-            gas_limit,
             block_gas_limit,
             base_fee_per_gas,
         } = self;
@@ -299,7 +309,6 @@ impl BlockMetadataBuilder {
         let block_hash = value_or_error!(BlockMetadataBuilder, "block_hash", block_hash);
         let timestamp = value_or_error!(BlockMetadataBuilder, "timestamp", timestamp);
         let chain_id = value_or_error!(BlockMetadataBuilder, "chain_id", chain_id);
-        let gas_limit = value_or_error!(BlockMetadataBuilder, "gas_limit", gas_limit);
         let block_gas_limit =
             value_or_error!(BlockMetadataBuilder, "block_gas_limit", block_gas_limit);
         let base_fee_per_gas =
@@ -313,7 +322,6 @@ impl BlockMetadataBuilder {
             timestamp,
             to,
             input: Self::get_block_prologue(),
-            gas_limit,
             block_gas_limit,
             base_fee_per_gas,
         })
@@ -339,7 +347,6 @@ mod tests {
     const BLOCK_HASH: B256 =
         b256!("abababababababababababababababababababababababababababababababab");
     const TIMESTAMP: u64 = 1_700_000_000;
-    const GAS_LIMIT: u64 = 12_345_678;
     const BLOCK_GAS_LIMIT: u64 = 500_000_000;
     const BASE_FEE_PER_GAS: u64 = 100_000_000_000;
 
@@ -349,7 +356,6 @@ mod tests {
             .block_hash(BLOCK_HASH)
             .timestamp(U256::from(TIMESTAMP))
             .chain_id(CHAIN_ID)
-            .gas_limit(GAS_LIMIT)
             .block_gas_limit(BLOCK_GAS_LIMIT)
             .base_fee_per_gas(BASE_FEE_PER_GAS)
     }
@@ -366,7 +372,7 @@ mod tests {
         assert_eq!(meta.block_hash(), BLOCK_HASH);
         assert_eq!(meta.timestamp(), U256::from(TIMESTAMP));
         assert_eq!(meta.target(), REGISTRY);
-        assert_eq!(meta.gas_limit(), GAS_LIMIT);
+        assert_eq!(meta.gas_limit(), DEFAULT_BLOCK_METADATA_GAS_LIMIT);
         assert_eq!(meta.block_gas_limit(), BLOCK_GAS_LIMIT);
         assert_eq!(meta.base_fee_per_gas(), BASE_FEE_PER_GAS);
     }
@@ -434,20 +440,6 @@ mod tests {
             .block_hash(BLOCK_HASH)
             .timestamp(U256::from(TIMESTAMP))
             .chain_id(CHAIN_ID)
-            .block_gas_limit(BLOCK_GAS_LIMIT)
-            .base_fee_per_gas(BASE_FEE_PER_GAS)
-            .build()
-            .unwrap_err();
-        assert!(
-            matches!(err, SupraExtensionError::MissingBuilderValue(_, ref f) if f == "gas_limit")
-        );
-
-        let err = BlockMetadataBuilder::new(REGISTRY)
-            .height(HEIGHT)
-            .block_hash(BLOCK_HASH)
-            .timestamp(U256::from(TIMESTAMP))
-            .chain_id(CHAIN_ID)
-            .gas_limit(GAS_LIMIT)
             .base_fee_per_gas(BASE_FEE_PER_GAS)
             .build()
             .unwrap_err();
@@ -460,7 +452,6 @@ mod tests {
             .block_hash(BLOCK_HASH)
             .timestamp(U256::from(TIMESTAMP))
             .chain_id(CHAIN_ID)
-            .gas_limit(GAS_LIMIT)
             .block_gas_limit(BLOCK_GAS_LIMIT)
             .build()
             .unwrap_err();
@@ -493,7 +484,6 @@ mod tests {
             r#""timestamp":"0x6553f100","#,
             r#""to":"0x1111111111111111111111111111111111111111","#,
             r#""input":"0x7ded091b","#,
-            r#""gasLimit":"0xbc614e","#,
             r#""blockGasLimit":"0x1dcd6500","#,
             r#""baseFeePerGas":"0x174876e800"}"#,
         );
@@ -510,7 +500,6 @@ mod tests {
             "20000000000000000000000000000000000000000000000000000000006553f100",
             "141111111111111111111111111111111111111111",
             "047ded091b",
-            "080000000000bc614e",
             "08000000001dcd6500",
             "08000000174876e800",
         );
@@ -528,7 +517,7 @@ mod tests {
 
         assert_eq!(meta.chain_id(), Some(CHAIN_ID));
         assert_eq!(meta.nonce(), HEIGHT); // nonce == height
-        assert_eq!(meta.gas_limit(), GAS_LIMIT);
+        assert_eq!(meta.gas_limit(), DEFAULT_BLOCK_METADATA_GAS_LIMIT);
         assert_eq!(meta.gas_price(), Some(0));
         assert_eq!(meta.max_fee_per_gas(), 0);
         assert_eq!(meta.max_priority_fee_per_gas(), None);
@@ -560,7 +549,6 @@ mod tests {
             .block_hash(B256::ZERO)
             .timestamp(U256::ZERO)
             .chain_id(0)
-            .gas_limit(0)
             .block_gas_limit(0)
             .base_fee_per_gas(0)
             .build()

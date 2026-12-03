@@ -119,21 +119,10 @@ non-final average per task. Scenario 1 also logs the premium per registered task
 block, at block-start, via `blockPrologue()`. `BlockMeta` maintains an ordered list
 of `(target contract, selector, gasLimit)` entries — a "cron-within-a-block" for
 system hooks that must run every block without a user transaction — and
-`blockPrologue()` just loops that list:
-
-```
-// BlockMeta.sol
-function blockPrologue() external {
-    msg.sender.enforceIsVmSigner();
-    for (uint256 i = 0; i < executions.length; i++) {
-        uint256 entry = executions[i];
-        uint64 gasLimit = uint64(entry);                 // this entry's OWN registered gas limit
-        (address target, bytes4 selector) = unpackExecution(entry);
-        (bool ok, bytes memory data) = target.call{gas: gasLimit}(abi.encodePacked(selector));
-        if (ok) { emit CallSucceeded(target, selector); } else { emit CallFailed(target, selector, data); }
-    }
-}
-```
+`blockPrologue()` loops that list, calling each entry's target with the entry's own
+registered gas limit and the selector as the whole calldata, and emitting
+`CallSucceeded`, or `CallFailed` with the first `MAX_LOGGED_RETURN_DATA` (128) bytes of
+the call's return data. It copies no other return data.
 
 `monitorCycleEnd` was added to that list via a governance/multisig action
 (`InitializeCycleMonitoring` in `solidity/supra_contracts/script/GovActions.s.sol`,
@@ -144,38 +133,33 @@ repo** — whoever submits that governance action sets it via the `SelectorGasLi
 env var. This is the actual `monitorCycleEnd` gas budget the guidance in this
 document is sizing against.
 
-### Two gas ceilings, only one of which is enforced in code
+### The block-metadata transaction's gas limit and the registration budget
 
-There are two distinct "total gas" concepts here, and only a genesis-time check
-connects them:
+The node executes the `BlockMetadata` system transaction that calls `blockPrologue()`
+with the gas limit `DEFAULT_BLOCK_METADATA_GAS_LIMIT`
+(`crates/supra-extension/src/transactions/block_metadata.rs`, `TX_GAS_LIMIT_CAP`,
+16,777,216). The transaction carries no gas limit of its own, and `BlockMeta` holds the
+same figure as `BLOCK_METADATA_GAS_LIMIT` (Entropy-Foundation/smr-moonshot#5339).
+`register` and `updateExecutionOrder` require
 
-1. **`BlockMeta.blockPrologueGasCap`** — an on-chain `uint64` state variable, the sum
-   that all registered entries' individual gas limits must fit under. Enforced at
-   *registration time only*, in `register()`:
-   ```
-   uint256 upperBound = forwardingRuleCompatibleUpperBoundGasCap(blockPrologueGasCap); // cap * 63/64
-   require(uint256(totalGasAllocated) + _gasLimit <= upperBound, GasCapExceeded());
-   ```
-   The `* 63/64` factor accounts for the EVM's own forwarding rule (a `call` can
-   never forward more than 63/64 of the gas available to its caller), so the sum of
-   what `blockPrologue()` hands out to entries has to leave that margin. The owner
-   can raise this cap later via `setBlockPrologueGasCap`.
-2. **`DEFAULT_BLOCK_METADATA_GAS_LIMIT`** (`crates/supra-extension/src/transactions/block_metadata.rs`,
-   = `TX_GAS_LIMIT_CAP` = 16,777,216, the EIP-7825 network-wide transaction gas cap)
-   — the ceiling on the *outer* `BlockMetadata` system transaction that carries the
-   `blockPrologue()` call itself. This is a Rust/consensus-layer constant; Solidity
-   has no reference to it at all.
+```
+sum(gasLimit) + entries * ENTRY_GAS_RESERVE + PROLOGUE_GAS_RESERVE <= BLOCK_METADATA_GAS_LIMIT * 63/64 * 63/64
+```
 
-The **only** code-level tie between the two is at genesis:
-`GenesisTransactionGeneratorConfig::is_valid()` (`crates/supra-extension/src/contracts/configs.rs`)
-rejects a genesis `block_prologue_gas_cap` greater than `DEFAULT_BLOCK_METADATA_GAS_LIMIT`.
-**After genesis, nothing stops `blockPrologueGasCap` from being raised (via
-`setBlockPrologueGasCap`) past what the outer transaction can actually ever afford.**
-If that happens, `register()` will happily accept more/bigger entries than the
-transaction can really fund, and at execution time individual `call{gas: gasLimit}`
-sub-calls will just silently receive less gas than their registered limit once the
-outer call frame runs low — showing up as spurious `CallFailed` events, not a
-revert with a clear reason.
+- `ENTRY_GAS_RESERVE` (16,500) is `blockPrologue()`'s own cost for one entry: reading it,
+  calling a cold target, through an EIP-7702 delegation to a cold delegate, and emitting
+  `CallFailed` with the longest logged return data.
+- `PROLOGUE_GAS_RESERVE` (12,000) is its cost outside the entries: the proxy's dispatch to
+  the implementation, the caller check, the reentrancy guard and reading the entry count.
+- Each `63/64` is a forwarding step that keeps 1/64 of the gas: the proxy's `DELEGATECALL`
+  to the implementation, and the `CALL` to each entry.
+
+With that bound every entry's call receives its whole registered gas limit and
+`blockPrologue()` completes, whatever the targets do. `crates/ee-tests/src/block_prologue_gas.rs`
+measures the reserves under this fork's revm, 10,924 gas per entry and 7,866 outside the
+entries, each reserve being that figure plus 50%, and runs `blockPrologue()` with entries
+filling the bound. `BlockMeta.maxRegistrableGasLimit()` returns the largest gas limit a new
+entry can have: 16,228,524 with no other entry.
 
 ### Why a mis-sized `monitorCycleEnd` entry fails quietly, not loudly
 
@@ -198,15 +182,15 @@ registered entry keeps running fine.
 > NOT automatically safe.
 
 Confirmed by reading `LibCommon.validateConfigParameters` directly: it checks
-non-zero values and simple orderings, and never references `BlockMeta`,
-`blockPrologueGasCap`, or any gas-limit constant. **There is no code path anywhere
+non-zero values and simple orderings, and never references `BlockMeta` or any gas-limit
+constant. **There is no code path anywhere
 in this repo that checks the automation registry's task capacity against
 `monitorCycleEnd`'s registered `BlockMeta` gas limit, in either direction.** The two
 are governed independently:
 
 | Who controls it | What | Where |
 | --- | --- | --- |
-| `BlockMeta`'s owner (foundation multisig) | `monitorCycleEnd`'s registered `selectorGasLimit`, `blockPrologueGasCap` | `BlockMeta.register` / `.setBlockPrologueGasCap`, via `InitializeCycleMonitoring`/governance actions |
+| `BlockMeta`'s owner (foundation multisig) | `monitorCycleEnd`'s registered `selectorGasLimit` | `BlockMeta.register`, via `InitializeCycleMonitoring`/governance actions |
 | The automation registry's owner/governance | `taskCapacity`, `sysTaskCapacity` | `ConfigFacet.updateConfigBuffer` |
 
 **Guideline: governance must treat these as one joint change, never independently.**
@@ -220,9 +204,8 @@ tests: their capacity and limits are constants in `MonitorCycleEndGas.t.sol`
 run. Then confirm the
 resulting `monitorCycleEnd` gas figure still fits under `monitorCycleEnd`'s
 currently-registered `BlockMeta` gas limit — re-registering it with a higher
-`selectorGasLimit` first if it doesn't, and confirming that fits under
-`blockPrologueGasCap` (with headroom left for whatever other entries are also
-registered there) and, transitively, under `DEFAULT_BLOCK_METADATA_GAS_LIMIT`.
+`selectorGasLimit` first if it doesn't, which `BlockMeta` accepts only when it fits the
+budget above beside the other entries registered there (`BlockMeta.maxRegistrableGasLimit()`).
 Doing it in the other order — raising capacity first — will silently stall
 automation the moment `monitorCycleEnd`'s real cost outgrows its registered limit.
 
