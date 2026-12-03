@@ -115,15 +115,20 @@ fn block_timestamp_abi_matches_the_solidity_interface() {
 #[test]
 fn evm_gas_config_abi_matches_the_solidity_interface() {
     use ISupraEvmGasConfig::{
-        minGasPriceCall, txGasLimitCapCall, ISupraEvmGasConfigCalls, ISupraEvmGasConfigErrors,
-        MalformedInput, UnknownSelector,
+        crossingGasCostCall, minGasPriceCall, txGasLimitCapCall, ISupraEvmGasConfigCalls,
+        ISupraEvmGasConfigErrors, MalformedInput, UnknownSelector,
     };
 
     assert_call::<txGasLimitCapCall>("txGasLimitCap()", [0x91, 0xac, 0xc9, 0xf5]);
     assert_call::<minGasPriceCall>("minGasPrice()", [0xd9, 0x6e, 0xd5, 0x05]);
+    assert_call::<crossingGasCostCall>("crossingGasCost()", [0x86, 0x78, 0x6b, 0xf8]);
     assert_same_set(
         ISupraEvmGasConfigCalls::SELECTORS,
-        &[txGasLimitCapCall::SELECTOR, minGasPriceCall::SELECTOR],
+        &[
+            txGasLimitCapCall::SELECTOR,
+            minGasPriceCall::SELECTOR,
+            crossingGasCostCall::SELECTOR,
+        ],
         "the functions of ISupraEvmGasConfig",
     );
 
@@ -365,6 +370,10 @@ fn return_values_decode_as_the_declared_types() {
     let price = ISupraEvmGasConfig::minGasPriceCall::abi_decode_returns(&word(44))
         .expect("one word decodes as uint256");
     assert_eq!(price, U256::from(44));
+
+    let crossing_gas = ISupraEvmGasConfig::crossingGasCostCall::abi_decode_returns(&word(46))
+        .expect("one word decodes as uint64");
+    assert_eq!(crossing_gas, 46_u64);
 
     let quants = ISupraNativeCrossing::crossToMoveCall::abi_decode_returns(&word(45))
         .expect("one word decodes as uint64");
