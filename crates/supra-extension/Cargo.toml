@@ -60,3 +60,12 @@ serde = ["alloy-serde", "alloy-consensus/serde", "alloy-eips/serde", "primitives
 # Add this crate as a `[build-dependencies]` entry with `features = ["build-utils"]`
 # to use them from another crate's build script.
 build-utils = ["dep:foundry-config", "dep:toml", "dep:foundry-compilers"]
+
+# Integration tests of `build_utils`, which exists only with the `build-utils` feature.
+[[test]]
+name = "foundry_config_isolation"
+required-features = ["build-utils"]
+
+[[test]]
+name = "damaged_artifact_recompile"
+required-features = ["build-utils"]

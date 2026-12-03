@@ -363,6 +363,34 @@ contract AutomationFeeMultiplierTest is Test {
         assertGt(fee, AUTOMATION_BASE_FEE, "expected a nonzero congestion component on top of the base fee");
     }
 
+    /// @dev calculateExponentiation squares the base only while exponent bits remain, so its
+    ///      largest intermediate is the base raised to the highest power of two in the exponent,
+    ///      not the next one. At exponent 128 (highest bit 7) and a 75 % surplus the result,
+    ///      1.75^128 scaled by DECIMAL, fits a uint256 and a 1-wei congestion base fee keeps the
+    ///      fee within uint128, while 1.75^256 scaled by DECIMAL does not fit a uint256. The fee is
+    ///      therefore computed only if no square follows the last bit (#42, #3445).
+    ///      Expected value: 1.75^128 under the same fixed-point steps (multiply then divide by
+    ///      DECIMAL = 1e8, truncating), times 1 wei / DECIMAL, plus the automation base fee.
+    function testFeeMultiplier_NoSquareAfterTheLastExponentBit() public {
+        InitParams memory p = LibDiamondUtils.defaultInitParams();
+        p.registryMaxGasCap             = REGISTRY_MAX_GAS;
+        p.sysRegistryMaxGasCap          = REGISTRY_MAX_GAS;
+        p.congestionThresholdPercentage = 0;
+        p.congestionExponent            = 128;
+        p.maxCongestionExponent         = 128;
+        p.congestionBaseFeeWeiPerSec    = 1;
+        p.automationBaseFeeWeiPerSec    = AUTOMATION_BASE_FEE;
+
+        vm.startPrank(admin);
+        Deployment memory d = LibDiamondUtils.deploy(admin, address(wsupra), p);
+        vm.stopPrank();
+
+        // 75 % of the gas cap, so with a 0 % threshold the surplus is 75 %.
+        uint128 gas75 = uint128((75 * uint256(REGISTRY_MAX_GAS)) / 100);
+        uint128 expectedCongestionFee = 12_849_026_693_298_902_929_706_018_488_206;
+        assertEq(_calc(d.diamond, gas75), AUTOMATION_BASE_FEE + expectedCongestionFee);
+    }
+
     /// @dev _exponent = type(uint8).max (255) at the same worst-case base is
     ///      mathematically too large to fit in uint256 regardless of algorithm —
     ///      2.0^255 scaled by DECIMAL exceeds type(uint256).max. This must still

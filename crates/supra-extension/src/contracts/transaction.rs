@@ -236,6 +236,43 @@ mod tests {
         assert_eq!(iterated, order.iter().collect::<Vec<_>>());
     }
 
+    /// A genesis transaction carries no native value (Entropy-Foundation/smr-moonshot#3946):
+    /// native SUPRA on SupraEVM is created only by a crossing. The pattern names every field and
+    /// has no `..`, so a field added to `GenesisTransaction` fails to compile here and has to be
+    /// reviewed against #3946 before this list is extended.
+    #[test]
+    fn genesis_transaction_has_no_value_field() {
+        let txn = GenesisTransaction::create(SENDER, vec![0x00], 0, DEPLOY_ADDR);
+        let GenesisTransaction {
+            sender: _,
+            nonce: _,
+            data: _,
+            kind: _,
+            deploy_address: _,
+        } = txn;
+    }
+
+    /// The serialized form, which is what a genesis config carries to the node, has exactly the
+    /// five fields above and no `value`. Complements `genesis_transaction_has_no_value_field` for
+    /// a field added through serde alone (for example by `#[serde(flatten)]`).
+    #[test]
+    fn serialized_genesis_transaction_has_no_value_field() {
+        let txn = GenesisTransaction::create(SENDER, vec![0x00], 0, DEPLOY_ADDR);
+        let json = serde_json::to_value(&txn).expect("a genesis transaction serializes");
+        let mut keys: Vec<&str> = json
+            .as_object()
+            .expect("a genesis transaction serializes to a JSON object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["data", "deploy_address", "kind", "nonce", "sender"],
+            "do not add a field to this list without reviewing it against smr-moonshot#3946"
+        );
+    }
+
     #[test]
     fn create_sets_fields_correctly() {
         let data = vec![0xde, 0xad, 0xbe, 0xef];

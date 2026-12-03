@@ -523,6 +523,22 @@ mod tests {
     use alloy_consensus::transaction::Transaction;
     use primitives::supra_constants::VM_SIGNER;
 
+    /// `AutomationTaskRemovalReason` encodes `LibCommon.TaskRemovalReason` as its `uint8` value,
+    /// so the two list the same variants in the same order (Entropy-Foundation/smr-moonshot#4923).
+    #[test]
+    fn removal_reason_mirrors_lib_common_task_removal_reason() {
+        crate::solidity_enums::assert_mirrors_lib_common_enum(
+            "TaskRemovalReason",
+            &[
+                ("ERROR", AutomationTaskRemovalReason::Error),
+                ("CONFIG_UPDATE", AutomationTaskRemovalReason::ConfigUpdate),
+            ],
+        );
+        // The encoding direction, which is what a removal record carries, agrees with decoding.
+        assert_eq!(u8::from(AutomationTaskRemovalReason::Error), 0);
+        assert_eq!(u8::from(AutomationTaskRemovalReason::ConfigUpdate), 1);
+    }
+
     const REGISTRY_ADDR: Address = address!("0000000000000000000000000000000000001234");
     const CHAIN_ID: ChainId = 6;
     const BLOCK_HEIGHT: u64 = 100;

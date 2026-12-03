@@ -175,8 +175,15 @@ impl AutomationRegistryConfigV1 {
                 "[System] Registry max gas cap must be positive"
             ));
         }
-        if self.cycle_duration_secs > self.task_duration_cap_secs
-            || self.cycle_duration_secs > self.sys_task_duration_cap_secs
+        // The same rules as `LibCommon.validateConfigParameters`, which `DiamondInit` applies to
+        // this config: a cycle has a positive duration, and both task duration caps are strictly
+        // greater than it. A config `DiamondInit` refuses must be refused here, before it reaches a
+        // genesis transaction (Entropy-Foundation/smr-moonshot#4923).
+        if self.cycle_duration_secs == 0 {
+            return Err(anyhow::anyhow!("Cycle duration must be positive"));
+        }
+        if self.task_duration_cap_secs <= self.cycle_duration_secs
+            || self.sys_task_duration_cap_secs <= self.cycle_duration_secs
         {
             return Err(anyhow::anyhow!(
                 "[System] Task duration cap should be greater than cycle duration"
@@ -336,6 +343,42 @@ mod tests {
 
     // --- AutomationRegistryConfigV1::is_valid ---
 
+    /// The default fees are the SUPRA amounts their doc comments state, at 10^18 wei per SUPRA
+    /// (Entropy-Foundation/smr-moonshot#4471). Each expected value is written in SUPRA, as the
+    /// doc comment states it, and converted here, so the constant and the comment are checked
+    /// against each other rather than against a second copy of the wei figure.
+    #[test]
+    fn default_fees_are_the_stated_supra_amounts() {
+        const WEI_PER_SUPRA: u128 = 10u128.pow(18);
+        // 0.004 SUPRA/sec = 4 / 1000 SUPRA/sec.
+        assert_eq!(
+            DEFAULT_AUTOMATION_BASE_FEE_WEI_PER_SEC,
+            4 * WEI_PER_SUPRA / 1000
+        );
+        // 0.004 SUPRA/sec = 4 / 1000 SUPRA/sec.
+        assert_eq!(
+            DEFAULT_CONGESTION_BASE_FEE_WEI_PER_SEC,
+            4 * WEI_PER_SUPRA / 1000
+        );
+        // 0.05 SUPRA = 5 / 100 SUPRA.
+        assert_eq!(DEFAULT_FLAT_REGISTRATION_FEE_WEI, 5 * WEI_PER_SUPRA / 100);
+
+        // The default config carries these constants unchanged.
+        let config = AutomationRegistryConfigV1::default();
+        assert_eq!(
+            config.automation_base_fee_wei_per_sec,
+            DEFAULT_AUTOMATION_BASE_FEE_WEI_PER_SEC
+        );
+        assert_eq!(
+            config.congestion_base_fee_wei_per_sec,
+            DEFAULT_CONGESTION_BASE_FEE_WEI_PER_SEC
+        );
+        assert_eq!(
+            config.flat_registration_fee_wei,
+            DEFAULT_FLAT_REGISTRATION_FEE_WEI
+        );
+    }
+
     #[test]
     fn valid_automation_config_is_accepted() {
         assert!(valid_automation_config().is_valid().is_ok());
@@ -404,15 +447,53 @@ mod tests {
         assert!(config.is_valid().is_err());
     }
 
+    /// `LibCommon.validateConfigParameters` refuses a task duration cap equal to the cycle
+    /// duration (`_taskDurationCapSecs <= _cycleDurationSecs`), so the generator does too.
     #[test]
-    fn cycle_duration_equal_to_task_duration_cap_is_accepted() {
+    fn cycle_duration_equal_to_task_duration_cap_is_rejected() {
         let config = AutomationRegistryConfigV1 {
             task_duration_cap_secs: 100,
+            sys_task_duration_cap_secs: 101,
+            cycle_duration_secs: 100,
+            ..valid_automation_config()
+        };
+        assert!(config.is_valid().is_err());
+    }
+
+    /// The system-task counterpart of `cycle_duration_equal_to_task_duration_cap_is_rejected`
+    /// (`_sysTaskDurationCapSecs <= _cycleDurationSecs`).
+    #[test]
+    fn cycle_duration_equal_to_sys_task_duration_cap_is_rejected() {
+        let config = AutomationRegistryConfigV1 {
+            task_duration_cap_secs: 101,
             sys_task_duration_cap_secs: 100,
             cycle_duration_secs: 100,
             ..valid_automation_config()
         };
+        assert!(config.is_valid().is_err());
+    }
+
+    /// The smallest caps `LibCommon.validateConfigParameters` accepts for a cycle duration are one
+    /// second longer than it.
+    #[test]
+    fn task_duration_caps_one_second_above_cycle_duration_are_accepted() {
+        let config = AutomationRegistryConfigV1 {
+            task_duration_cap_secs: 101,
+            sys_task_duration_cap_secs: 101,
+            cycle_duration_secs: 100,
+            ..valid_automation_config()
+        };
         assert!(config.is_valid().is_ok());
+    }
+
+    /// `LibCommon.validateConfigParameters` refuses a zero cycle duration (`InvalidCycleDuration`).
+    #[test]
+    fn zero_cycle_duration_secs_is_rejected() {
+        let config = AutomationRegistryConfigV1 {
+            cycle_duration_secs: 0,
+            ..valid_automation_config()
+        };
+        assert!(config.is_valid().is_err());
     }
 
     #[test]

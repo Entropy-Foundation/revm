@@ -388,8 +388,11 @@ library LibCommon {
     ///      after the boundary has been checked whatever order the setters were called in. The
     ///      per-transaction cap itself is governed in the gas schedule and can fall later;
     ///      `CoreViewFacet.getRecordMaxTaskCount` then returns 0 and the node pauses automation. Not
-    ///      called from `DiamondInit`: the registry is initialised before the gas config
-    ///      precompile serves a value, both at genesis and in the test fixtures.
+    ///      called from `DiamondInit`. On chain the gas config precompile serves the published
+    ///      gas config during the genesis transactions, but the Forge fixtures install it only
+    ///      after the diamond is deployed and this repository's genesis execution tests
+    ///      (crates/ee-tests) run without it; see the comment above the record sizing defaults in
+    ///      `DiamondInit.init`.
     function requireRecordSizingFits(
         RecordSizingParameters memory _parameters,
         uint256 _storedWords,

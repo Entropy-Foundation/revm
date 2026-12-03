@@ -194,6 +194,53 @@ contract GovActionsTest is Test {
         assertEq(selectors[0], ICoreFacet.monitorCycleEnd.selector);
     }
 
+    /// @dev digest() hashes the call run() submits, for each action: it is what the wallet stores
+    /// for that submission. submit_governance_action.sh compares it with the stored hash before
+    /// resuming a pending transaction.
+    function test_digestIsTheContentHashOfTheSubmittedCall() public {
+        InitializeCycleMonitoringHarness monitoring = cycleMonitoring(SELECTOR_GAS_LIMIT);
+        monitoring.run();
+        assertEq(monitoring.digest(), wallet.getTransactionContentHash(0), "InitializeCycleMonitoring");
+
+        address account = makeAddr("account");
+        vm.mockCall(
+            registry, abi.encodeCall(IRegistryFacet.isAuthorizedSubmitter, (account)), abi.encode(false)
+        );
+        AuthorizeAccountHarness authorize = new AuthorizeAccountHarness();
+        authorize.configure(payable(address(wallet)), registry, account);
+        authorize.run();
+        assertEq(authorize.digest(), wallet.getTransactionContentHash(1), "AuthorizeAccount");
+
+        vm.mockCall(registry, abi.encodeCall(ICoreViewFacet.isAutomationEnabled, ()), abi.encode(true));
+        EnableDisableAutomationHarness disable = new EnableDisableAutomationHarness();
+        disable.configure(payable(address(wallet)), registry, false);
+        disable.run();
+        assertEq(disable.digest(), wallet.getTransactionContentHash(2), "EnableDisableAutomation");
+    }
+
+    /// @dev Different actions, and the same action with different inputs, have different digests,
+    /// so a resume that names an action other than the pending one is refused.
+    function test_digestDiffersBetweenActionsAndInputs() public {
+        bytes32 monitoring = cycleMonitoring(SELECTOR_GAS_LIMIT).digest();
+        bytes32 monitoringOtherLimit = cycleMonitoring(SELECTOR_GAS_LIMIT - 1).digest();
+
+        EnableDisableAutomationHarness enable = new EnableDisableAutomationHarness();
+        enable.configure(payable(address(wallet)), registry, true);
+        EnableDisableAutomationHarness disable = new EnableDisableAutomationHarness();
+        disable.configure(payable(address(wallet)), registry, false);
+
+        AuthorizeAccountHarness authorize = new AuthorizeAccountHarness();
+        authorize.configure(payable(address(wallet)), registry, makeAddr("account"));
+
+        bytes32[5] memory digests =
+            [monitoring, monitoringOtherLimit, enable.digest(), disable.digest(), authorize.digest()];
+        for (uint256 i; i < digests.length; i++) {
+            for (uint256 j = i + 1; j < digests.length; j++) {
+                assertNotEq(digests[i], digests[j]);
+            }
+        }
+    }
+
     function test_acceptsTheLargestLimitBlockMetaAccepts() public {
         assertEq(blockMeta.maxRegistrableGasLimit(), FIRST_ENTRY_LIMIT);
         cycleMonitoring(FIRST_ENTRY_LIMIT).run();

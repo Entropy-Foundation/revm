@@ -109,14 +109,21 @@ contract ConfigFacet is IConfigFacet, IFacetSelectors {
     }
 
     /// @notice Function to withdraw the accumulated fees.
+    /// @dev Accepted while the cycle is STARTED or READY. While a cycle transition is pending,
+    ///      FINISHED or SUSPENDED, it reverts with `CycleTransitionInProgress`; retry once the
+    ///      transition is processed (Entropy-Foundation/smr-moonshot#4923).
     /// @param _amount Amount to withdraw.
     /// @param _recipient Address to withdraw fees to.
     function withdrawFees(uint256 _amount, address _recipient) external {
         LibDiamond.enforceIsContractOwner();
+        AppStorage storage s = LibAppStorage.appStorage();
+        // FINISHED and SUSPENDED are the two states in which a cycle transition is pending.
+        if (s.cycleState == LibCommon.CycleState.FINISHED || s.cycleState == LibCommon.CycleState.SUSPENDED) {
+            revert CycleTransitionInProgress();
+        }
 
         if (_amount == 0) { revert InvalidAmount(); }
         LibUtils.validateAddress(_recipient);
-        AppStorage storage s = LibAppStorage.appStorage();
         uint256 balance = IERC20(s.erc20Supra).balanceOf(address(this));
 
         if (balance < _amount) { revert InsufficientBalance(); }
