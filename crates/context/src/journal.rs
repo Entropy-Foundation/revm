@@ -209,6 +209,11 @@ impl<DB: Database, ENTRY: JournalEntryTr> JournalTr for Journal<DB, ENTRY> {
     }
 
     #[inline]
+    fn set_eip8246_disabled(&mut self, disabled: bool) {
+        self.inner.set_eip8246_disabled(disabled);
+    }
+
+    #[inline]
     fn transfer(
         &mut self,
         from: Address,

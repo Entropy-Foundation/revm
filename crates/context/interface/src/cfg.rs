@@ -193,6 +193,23 @@ pub trait Cfg {
     /// Returns whether EIP-7708 (ETH transfers emit logs) is disabled.
     fn is_eip7708_disabled(&self) -> bool;
 
+    /// Returns whether [EIP-8246] (`SELFDESTRUCT` does not burn the balance) is disabled.
+    ///
+    /// When it returns `false`, EIP-8246 applies at Cancun and every later spec: a `SELFDESTRUCT`
+    /// to the executing account leaves the balance unchanged, and, unless
+    /// [`Self::is_eip8246_delayed_clear_disabled`] returns `true`, an account marked for
+    /// self-destruction that holds a balance at the end of its transaction keeps the balance with
+    /// its nonce set to `0` and its code and storage cleared. With delayed clearing disabled, the
+    /// clearing is left to the embedder, and an account still marked self-destructed when the
+    /// state is committed is deleted with its balance.
+    ///
+    /// When it returns `true`, a `SELFDESTRUCT` to the executing account in the transaction that
+    /// created it zeroes the balance, and an account marked for self-destruction is deleted with
+    /// any balance it holds. Below Cancun EIP-8246 does not apply, whatever this returns.
+    ///
+    /// [EIP-8246]: https://eips.ethereum.org/EIPS/eip-8246
+    fn is_eip8246_disabled(&self) -> bool;
+
     /// Returns whether the EIP-8246 delayed clearing of self-destructed accounts is disabled.
     ///
     /// When enabled, revm tracks all self-destructed addresses and, at the end of the
@@ -201,6 +218,11 @@ pub trait Cfg {
     /// reasons as it requires storing and iterating over all self-destructed accounts. When
     /// disabled, this clearing can be done outside of revm when applying accounts to database
     /// state.
+    ///
+    /// When it returns `true` while EIP-8246 applies, the clearing is left to the embedder: an
+    /// account that self-destructs keeps its balance and stays marked self-destructed, and an
+    /// account still marked self-destructed when the state is committed is deleted with its
+    /// balance.
     ///
     /// [EIP-8246]: https://eips.ethereum.org/EIPS/eip-8246
     fn is_eip8246_delayed_clear_disabled(&self) -> bool;
