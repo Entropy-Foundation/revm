@@ -141,7 +141,12 @@ pub trait JournalTr {
 
     /// Sets EIP-7708 and EIP-8246 configuration flags.
     ///
-    /// - `disabled`: Whether EIP-7708 (ETH transfers emit logs) is completely disabled.
+    /// - `disabled`: Whether EIP-7708 (value transfers emit logs) is disabled. When `false`, every
+    ///   non-zero value transfer to a different account emits a transfer log while EIP-8246
+    ///   applies, which is at Cancun and every later spec unless EIP-8246 is disabled (see
+    ///   [`JournalTr::set_eip8246_disabled`]): the transaction's value, a `CALL` with value, the
+    ///   endowment of a `CREATE` or `CREATE2`, and the balance a `SELFDESTRUCT` moves to another
+    ///   account. When `true`, no transfer log is emitted at any spec.
     /// - `eip8246_delayed_clear_disabled`: Whether the EIP-8246 delayed clearing of
     ///   self-destructed accounts is disabled. When enabled, revm tracks all self-destructed
     ///   addresses and, at the end of the transaction, clears the code, storage and nonce of
@@ -150,7 +155,7 @@ pub trait JournalTr {
     ///   self-destructed accounts. When disabled, this clearing can be done outside of revm
     ///   when applying accounts to database state. When disabled while EIP-8246 applies, the
     ///   clearing is left to the embedder, and an account still marked self-destructed when the
-    ///   state is committed is deleted with its balance.
+    ///   state is committed is deleted with its balance; no transfer log records that.
     fn set_eip7708_config(&mut self, disabled: bool, eip8246_delayed_clear_disabled: bool);
 
     /// Sets whether EIP-8246 (`SELFDESTRUCT` does not burn the balance) is disabled.

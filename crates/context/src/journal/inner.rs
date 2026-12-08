@@ -40,7 +40,20 @@ pub struct JournalCfg {
     /// [EIP-161]: https://eips.ethereum.org/EIPS/eip-161
     /// [EIP-6780]: https://eips.ethereum.org/EIPS/eip-6780
     pub spec: SpecId,
-    /// Whether EIP-7708 (ETH transfers emit logs) is disabled.
+    /// Whether [EIP-7708] (value transfers emit logs) is disabled.
+    ///
+    /// When unset, EIP-7708 applies while EIP-8246 applies, which is at Cancun and every later
+    /// spec unless [`Self::eip8246_disabled`] is set; see [`Self::is_eip7708_enabled`]. Every
+    /// non-zero value transfer to a different account then emits a log: the transaction's value,
+    /// a `CALL` with value, the endowment of a `CREATE` or `CREATE2`, and the balance a
+    /// `SELFDESTRUCT` moves to another account. Fees and balance changes made outside the
+    /// journal's transfer paths emit none. With [`Self::eip8246_delayed_clear_disabled`] set, an
+    /// account still marked self-destructed when the state is committed is deleted with its
+    /// balance, and no log records that.
+    ///
+    /// When set, no transfer log is emitted at any spec.
+    ///
+    /// [EIP-7708]: https://eips.ethereum.org/EIPS/eip-7708
     pub eip7708_disabled: bool,
     /// Whether [EIP-8246] (`SELFDESTRUCT` does not burn the balance) is disabled.
     ///
@@ -76,6 +89,21 @@ pub struct JournalCfg {
 }
 
 impl JournalCfg {
+    /// Returns whether [EIP-7708] applies: [`Self::eip7708_disabled`] is unset and [EIP-8246]
+    /// applies (see [`Self::is_eip8246_enabled`]), which it does at Cancun and every later spec
+    /// unless [`Self::eip8246_disabled`] is set.
+    ///
+    /// EIP-7708 requires EIP-8246. Without it a `SELFDESTRUCT` to the executing account zeroes
+    /// the balance, a balance change that a transfer log does not record, so EIP-7708 does not
+    /// apply.
+    ///
+    /// [EIP-7708]: https://eips.ethereum.org/EIPS/eip-7708
+    /// [EIP-8246]: https://eips.ethereum.org/EIPS/eip-8246
+    #[inline]
+    pub const fn is_eip7708_enabled(&self) -> bool {
+        !self.eip7708_disabled && self.is_eip8246_enabled()
+    }
+
     /// Returns whether [EIP-8246] applies: [`Self::eip8246_disabled`] is unset and the spec is
     /// Cancun or later.
     ///
@@ -369,7 +397,8 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
         self.cfg.spec = spec;
     }
 
-    /// Sets EIP-7708 and EIP-8246 configuration flags.
+    /// Sets EIP-7708 and EIP-8246 configuration flags. See [`JournalCfg::eip7708_disabled`] and
+    /// [`JournalCfg::eip8246_delayed_clear_disabled`].
     #[inline]
     pub const fn set_eip7708_config(
         &mut self,
@@ -1203,17 +1232,21 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
         self.logs.push(log);
     }
 
-    /// Creates and pushes an EIP-7708 ETH transfer log.
+    /// Pushes an [EIP-7708] transfer log of `balance` moved from `from` to `to`.
     ///
-    /// This emits a LOG3 with the Transfer event signature, matching ERC-20 transfer events.
-    /// Only emitted if EIP-7708 is enabled (Amsterdam and later) and balance is non-zero.
+    /// The log is emitted by [`ETH_TRANSFER_LOG_ADDRESS`] with three topics, the ERC-20
+    /// `Transfer(address,address,uint256)` signature ([`ETH_TRANSFER_LOG_TOPIC`]) and `from` and
+    /// `to` left-padded to 32 bytes, and with `balance` as a big-endian `uint256` as its data.
     ///
-    /// [EIP-7708](https://eips.ethereum.org/EIPS/eip-7708)
+    /// It is pushed when [`JournalCfg::is_eip7708_enabled`] holds, which it does while EIP-8246
+    /// applies and [`JournalCfg::eip7708_disabled`] is unset, and `balance` is non-zero. The journal's
+    /// transfer paths call it only for a transfer to a different account. A frame that reverts
+    /// truncates the journal's logs to its checkpoint, so it drops the log with the balance change.
+    ///
+    /// [EIP-7708]: https://eips.ethereum.org/EIPS/eip-7708
     #[inline]
     pub fn eip7708_transfer_log(&mut self, from: Address, to: Address, balance: U256) {
-        // Only emit log if EIP-7708 is enabled and balance is non-zero
-        if !self.cfg.spec.is_enabled_in(AMSTERDAM) || self.cfg.eip7708_disabled || balance.is_zero()
-        {
+        if !self.cfg.is_eip7708_enabled() || balance.is_zero() {
             return;
         }
 

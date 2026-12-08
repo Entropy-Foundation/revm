@@ -1,7 +1,8 @@
 //! Constants for [EIP-7708](https://eips.ethereum.org/EIPS/eip-7708): ETH transfers emit a log.
 //!
-//! This EIP specifies that all ETH transfers (transactions, CALL, SELFDESTRUCT) emit a log,
-//! making ETH transfers trackable like ERC-20 tokens.
+//! This EIP specifies that every non-zero ETH transfer to a different account emits a log: the
+//! value of a transaction, a `CALL` with value, the endowment of a `CREATE` or `CREATE2`, and the
+//! balance a `SELFDESTRUCT` moves to another account.
 
 use alloy_primitives::{address, b256, Address, B256};
 
@@ -19,10 +20,8 @@ pub const ETH_TRANSFER_LOG_ADDRESS: Address =
 pub const ETH_TRANSFER_LOG_TOPIC: B256 =
     b256!("0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef");
 
-/// The topic hash for burn events.
+/// The topic hash `keccak256("Burn(address,uint256)")`.
 ///
-/// This is emitted when a contract self-destructs to itself or when a
-/// self-destructed account still has remaining balance at end of transaction.
-/// `keccak256("Burn(address,uint256)")`
+/// Nothing in revm emits a log with this topic, and EIP-7708 specifies no burn log.
 pub const BURN_LOG_TOPIC: B256 =
     b256!("0xcc16f5dbb4873280815c1ee09dbd06736cffcc184412cf7a71a0fdb75d397ca5");

@@ -328,6 +328,9 @@ pub fn execute_test_suite(
             // EIP-8246 applies at every spec by default. Ethereum's expected results apply it
             // from Amsterdam only.
             cfg.amsterdam_eip8246_disabled = !cfg.spec().is_enabled_in(SpecId::AMSTERDAM);
+            // EIP-7708 transfer logs are emitted at every spec from Cancun by default.
+            // Ethereum's expected results include them from Amsterdam only.
+            cfg.amsterdam_eip7708_disabled = !cfg.spec().is_enabled_in(SpecId::AMSTERDAM);
 
             // Configure max blobs per spec
             if cfg.spec().is_enabled_in(SpecId::OSAKA) {

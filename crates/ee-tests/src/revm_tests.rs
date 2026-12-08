@@ -648,36 +648,6 @@ fn test_eip7708_no_log_for_zero_value() {
     assert_eq!(logs.len(), 0, "Expected no logs for zero value transfer");
 }
 
-/// Test that no transfer log is emitted before AMSTERDAM
-#[test]
-fn test_eip7708_no_log_before_amsterdam() {
-    let recipient = address!("0xc000000000000000000000000000000000000001");
-
-    let mut evm = Context::mainnet()
-        .with_cfg(CfgEnv::new_with_spec(SpecId::OSAKA)) // Before AMSTERDAM
-        .with_db(BenchmarkDB::new_bytecode(Bytecode::new()))
-        .build_mainnet();
-
-    let tx_value = U256::from(1_000_000_000_000_000u128); // 0.001 ETH (within balance)
-
-    let result = evm
-        .transact_one(
-            TxEnv::builder_for_bench()
-                .to(recipient)
-                .value(tx_value)
-                .gas_limit(100_000)
-                .gas_price(0)
-                .build_fill(),
-        )
-        .unwrap();
-
-    assert!(result.is_success());
-
-    // No logs should be emitted before AMSTERDAM
-    let logs = result.logs();
-    assert_eq!(logs.len(), 0, "Expected no logs before AMSTERDAM");
-}
-
 /// Bytecode that selfdestructs to the caller (different address)
 const SELFDESTRUCT_TO_CALLER_BYTECODE: &[u8] = &[
     opcode::CALLER, // Push caller address
