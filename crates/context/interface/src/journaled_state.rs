@@ -1,22 +1,32 @@
 //! Journaled state trait [`JournalTr`] and related types.
+
+pub mod account;
+pub mod entry;
+
 use crate::{
     context::{SStoreResult, SelfDestructResult},
     host::LoadError,
+    journaled_state::account::JournaledAccountTr,
+    ErasedError,
 };
 use core::ops::{Deref, DerefMut};
 use database_interface::Database;
 use primitives::{
-    hardfork::SpecId, Address, Bytes, HashSet, Log, StorageKey, StorageValue, B256, U256,
+    hardfork::SpecId, Address, AddressMap, AddressSet, Bytes, HashSet, Log, StorageKey,
+    StorageValue, B256, U256,
 };
 use state::{Account, AccountInfo, Bytecode};
 use std::{borrow::Cow, vec::Vec};
-
 /// Trait that contains database and journal of all changes that were made to the state.
 pub trait JournalTr {
     /// Database type that is used in the journal.
     type Database: Database;
     /// State type that is returned by the journal after finalization.
     type State;
+    /// Journal account allows modification of account with all needed changes.
+    type JournaledAccount<'a>: JournaledAccountTr
+    where
+        Self: 'a;
 
     /// Creates new Journaled state.
     ///
@@ -24,10 +34,30 @@ pub trait JournalTr {
     fn new(database: Self::Database) -> Self;
 
     /// Returns a mutable reference to the database.
-    fn db_mut(&mut self) -> &mut Self::Database;
+    fn db_mut(&mut self) -> &mut Self::Database {
+        self.db_and_state_mut().0
+    }
 
     /// Returns an immutable reference to the database.
-    fn db(&self) -> &Self::Database;
+    fn db(&self) -> &Self::Database {
+        self.db_and_state().0
+    }
+
+    /// Return the mutable current Journaled state.
+    fn evm_state_mut(&mut self) -> &mut Self::State {
+        self.db_and_state_mut().1
+    }
+
+    /// Return the current Journaled state.
+    fn evm_state(&self) -> &Self::State {
+        self.db_and_state().1
+    }
+
+    /// Returns immutable reference to the database and state.
+    fn db_and_state(&self) -> (&Self::Database, &Self::State);
+
+    /// Returns mutable reference to the database and state.
+    fn db_and_state_mut(&mut self) -> (&mut Self::Database, &mut Self::State);
 
     /// Returns the storage value from Journal state.
     ///
@@ -80,39 +110,68 @@ pub trait JournalTr {
     /// Logs the log in Journal state.
     fn log(&mut self, log: Log);
 
+    /// Take logs from journal.
+    fn take_logs(&mut self) -> Vec<Log>;
+
+    /// Returns the logs from journal.
+    fn logs(&self) -> &[Log];
+
     /// Marks the account for selfdestruction and transfers all the balance to the target.
     fn selfdestruct(
         &mut self,
         address: Address,
         target: Address,
-    ) -> Result<StateLoad<SelfDestructResult>, <Self::Database as Database>::Error>;
+        skip_cold_load: bool,
+    ) -> Result<StateLoad<SelfDestructResult>, JournalLoadError<<Self::Database as Database>::Error>>;
 
-    /// Warms the account and storage.
-    fn warm_account_and_storage(
-        &mut self,
-        address: Address,
-        storage_keys: impl IntoIterator<Item = StorageKey>,
-    ) -> Result<(), <Self::Database as Database>::Error>;
-
-    /// Warms the account. Internally calls [`JournalTr::warm_account_and_storage`] with empty storage keys.
-    fn warm_account(
-        &mut self,
-        address: Address,
-    ) -> Result<(), <Self::Database as Database>::Error> {
-        self.warm_account_and_storage(address, [])
-    }
+    /// Sets access list inside journal.
+    fn warm_access_list(&mut self, access_list: AddressMap<HashSet<StorageKey>>);
 
     /// Warms the coinbase account.
     fn warm_coinbase_account(&mut self, address: Address);
 
     /// Warms the precompiles.
-    fn warm_precompiles(&mut self, addresses: HashSet<Address>);
+    fn warm_precompiles(&mut self, addresses: &AddressSet);
 
     /// Returns the addresses of the precompiles.
-    fn precompile_addresses(&self) -> &HashSet<Address>;
+    fn precompile_addresses(&self) -> &AddressSet;
 
     /// Sets the spec id.
     fn set_spec_id(&mut self, spec_id: SpecId);
+
+    /// Sets EIP-7708 and EIP-8246 configuration flags.
+    ///
+    /// - `disabled`: Whether EIP-7708 (value transfers emit logs) is disabled. When `false`, every
+    ///   non-zero value transfer to a different account emits a transfer log while EIP-8246
+    ///   applies, which is at Cancun and every later spec unless EIP-8246 is disabled (see
+    ///   [`JournalTr::set_eip8246_disabled`]): the transaction's value, a `CALL` with value, the
+    ///   endowment of a `CREATE` or `CREATE2`, and the balance a `SELFDESTRUCT` moves to another
+    ///   account. When `true`, no transfer log is emitted at any spec.
+    /// - `eip8246_delayed_clear_disabled`: Whether the EIP-8246 delayed clearing of
+    ///   self-destructed accounts is disabled. When enabled, revm tracks all self-destructed
+    ///   addresses and, at the end of the transaction, clears the code, storage and nonce of
+    ///   any that still have a remaining balance while preserving the balance. This can be
+    ///   disabled for performance reasons as it requires storing and iterating over all
+    ///   self-destructed accounts. When disabled, this clearing can be done outside of revm
+    ///   when applying accounts to database state. When disabled while EIP-8246 applies, the
+    ///   clearing is left to the embedder, and an account still marked self-destructed when the
+    ///   state is committed is deleted with its balance; no transfer log records that.
+    fn set_eip7708_config(&mut self, disabled: bool, eip8246_delayed_clear_disabled: bool);
+
+    /// Sets whether EIP-8246 (`SELFDESTRUCT` does not burn the balance) is disabled.
+    ///
+    /// When `disabled` is `false`, EIP-8246 applies at Cancun and every later spec: a
+    /// `SELFDESTRUCT` to the executing account leaves the balance unchanged, and, while delayed
+    /// clearing is enabled (see [`JournalTr::set_eip7708_config`]), an account marked for
+    /// self-destruction that holds a balance at the end of its transaction keeps the balance with
+    /// its nonce set to `0` and its code and storage cleared. With delayed clearing disabled, the
+    /// clearing is left to the embedder, and an account still marked self-destructed when the
+    /// state is committed is deleted with its balance.
+    ///
+    /// When `disabled` is `true`, a `SELFDESTRUCT` to the executing account in the transaction
+    /// that created it zeroes the balance, and an account marked for self-destruction is deleted
+    /// with any balance it holds.
+    fn set_eip8246_disabled(&mut self, disabled: bool);
 
     /// Touches the account.
     fn touch_account(&mut self, address: Address);
@@ -133,7 +192,11 @@ pub trait JournalTr {
         balance: U256,
     ) -> Option<TransferError>;
 
-    /// Increments the balance of the account.
+    /// Marks the account as touched, creating journal entries
+    ///     - balance updated with old-balance reference
+    ///     - touched if the account was not yet touched globally in scope of execution session
+    ///     - nonce update if input bump_nonce is true
+    #[deprecated]
     fn caller_accounting_journal_entry(
         &mut self,
         address: Address,
@@ -149,25 +212,72 @@ pub trait JournalTr {
     ) -> Result<(), <Self::Database as Database>::Error>;
 
     /// Increments the nonce of the account.
+    #[deprecated]
     fn nonce_bump_journal_entry(&mut self, address: Address);
 
     /// Loads the account.
     fn load_account(
         &mut self,
         address: Address,
-    ) -> Result<StateLoad<&mut Account>, <Self::Database as Database>::Error>;
+    ) -> Result<StateLoad<&Account>, <Self::Database as Database>::Error>;
 
-    /// Loads the account code.
+    /// Loads the account code, use `load_account_with_code` instead.
+    #[inline]
+    #[deprecated(note = "Use `load_account_with_code` instead")]
     fn load_account_code(
         &mut self,
         address: Address,
-    ) -> Result<StateLoad<&mut Account>, <Self::Database as Database>::Error>;
+    ) -> Result<StateLoad<&Account>, <Self::Database as Database>::Error> {
+        self.load_account_with_code(address)
+    }
+
+    /// Loads the account with code.
+    fn load_account_with_code(
+        &mut self,
+        address: Address,
+    ) -> Result<StateLoad<&Account>, <Self::Database as Database>::Error>;
 
     /// Loads the account delegated.
     fn load_account_delegated(
         &mut self,
         address: Address,
     ) -> Result<StateLoad<AccountLoad>, <Self::Database as Database>::Error>;
+
+    /// Loads the journaled account.
+    #[inline]
+    fn load_account_mut(
+        &mut self,
+        address: Address,
+    ) -> Result<StateLoad<Self::JournaledAccount<'_>>, <Self::Database as Database>::Error> {
+        self.load_account_mut_skip_cold_load(address, false)
+            .map_err(JournalLoadError::unwrap_db_error)
+    }
+
+    /// Loads the journaled account.
+    fn load_account_mut_skip_cold_load(
+        &mut self,
+        address: Address,
+        skip_cold_load: bool,
+    ) -> Result<
+        StateLoad<Self::JournaledAccount<'_>>,
+        JournalLoadError<<Self::Database as Database>::Error>,
+    >;
+
+    /// Loads the journaled account.
+    #[inline]
+    fn load_account_with_code_mut(
+        &mut self,
+        address: Address,
+    ) -> Result<StateLoad<Self::JournaledAccount<'_>>, <Self::Database as Database>::Error> {
+        self.load_account_mut_optional_code(address, true)
+    }
+
+    /// Loads the journaled account.
+    fn load_account_mut_optional_code(
+        &mut self,
+        address: Address,
+        load_code: bool,
+    ) -> Result<StateLoad<Self::JournaledAccount<'_>>, <Self::Database as Database>::Error>;
 
     /// Sets bytecode with hash. Assume that account is warm.
     fn set_code_with_hash(&mut self, address: Address, code: Bytecode, hash: B256);
@@ -187,7 +297,7 @@ pub trait JournalTr {
         &mut self,
         address: Address,
     ) -> Result<StateLoad<Bytes>, <Self::Database as Database>::Error> {
-        let a = self.load_account_code(address)?;
+        let a = self.load_account_with_code(address)?;
         // SAFETY: Safe to unwrap as load_code will insert code if it is empty.
         let code = a.info.code.as_ref().unwrap().original_bytes();
 
@@ -199,7 +309,7 @@ pub trait JournalTr {
         &mut self,
         address: Address,
     ) -> Result<StateLoad<B256>, <Self::Database as Database>::Error> {
-        let acc = self.load_account_code(address)?;
+        let acc = self.load_account_with_code(address)?;
         if acc.is_empty() {
             return Ok(StateLoad::new(B256::ZERO, acc.is_cold));
         }
@@ -234,9 +344,6 @@ pub trait JournalTr {
     /// Returns the depth of the journal.
     fn depth(&self) -> usize;
 
-    /// Take logs from journal.
-    fn take_logs(&mut self) -> Vec<Log>;
-
     /// Commit current transaction journal and returns transaction logs.
     fn commit_tx(&mut self);
 
@@ -245,6 +352,22 @@ pub trait JournalTr {
     /// This function is useful to discard intermediate state that is interrupted by error and it will not revert
     /// any already committed changes and it is safe to call it multiple times.
     fn discard_tx(&mut self);
+
+    /// Returns `true` if the current transaction's journal contains any state-mutating entries.
+    ///
+    /// State-mutating entries are: storage writes (`SSTORE`), account creation (`CREATE`/`CREATE2`),
+    /// selfdestruct (`SELFDESTRUCT`), ETH transfers (`CALL` with non-zero value), nonce increments,
+    /// and code changes. `BalanceChange` entries are filtered by comparing the stored old balance
+    /// against the account's current balance in state, so a balance that has returned to its old
+    /// value is not counted.
+    ///
+    /// **Must be called before [`JournalTr::commit_tx`] or [`JournalTr::discard_tx`]** — both
+    /// of those methods clear the entry list, making detection impossible afterward.
+    ///
+    /// Used by the handler to validate that an [`crate::ExecutionMode::ReadOnly`] run leaves no
+    /// lasting change to accounts or storage. Transient storage writes and warming are not
+    /// mutations, and logs are not journal entries.
+    fn has_state_mutations(&self) -> bool;
 
     /// Clear current journal resetting it to initial state and return changes state.
     fn finalize(&mut self) -> Self::State;
@@ -268,16 +391,19 @@ pub enum JournalLoadError<E> {
     ColdLoadSkipped,
 }
 
+/// Journal error on loading of storage or account with Boxed Database error.
+pub type JournalLoadErasedError = JournalLoadError<ErasedError>;
+
 impl<E> JournalLoadError<E> {
     /// Returns true if the error is a database error.
     #[inline]
-    pub fn is_db_error(&self) -> bool {
+    pub const fn is_db_error(&self) -> bool {
         matches!(self, JournalLoadError::DBError(_))
     }
 
     /// Returns true if the error is a cold load skipped.
     #[inline]
-    pub fn is_cold_load_skipped(&self) -> bool {
+    pub const fn is_cold_load_skipped(&self) -> bool {
         matches!(self, JournalLoadError::ColdLoadSkipped)
     }
 
@@ -307,6 +433,18 @@ impl<E> JournalLoadError<E> {
         match self {
             JournalLoadError::DBError(e) => (LoadError::DBError, Some(e)),
             JournalLoadError::ColdLoadSkipped => (LoadError::ColdLoadSkipped, None),
+        }
+    }
+
+    /// Maps the database error to a new error.
+    #[inline]
+    pub fn map<B, F>(self, f: F) -> JournalLoadError<B>
+    where
+        F: FnOnce(E) -> B,
+    {
+        match self {
+            JournalLoadError::DBError(e) => JournalLoadError::DBError(f(e)),
+            JournalLoadError::ColdLoadSkipped => JournalLoadError::ColdLoadSkipped,
         }
     }
 }
@@ -345,6 +483,8 @@ pub struct JournalCheckpoint {
     pub log_i: usize,
     /// Checkpoint to where on revert we will go back to and revert other journal entries.
     pub journal_i: usize,
+    /// Checkpoint for self-destructed addresses tracking (EIP-7708).
+    pub selfdestructed_i: usize,
 }
 
 /// State load information that contains the data and if the account or storage is cold loaded
@@ -373,13 +513,15 @@ impl<T> DerefMut for StateLoad<T> {
 
 impl<T> StateLoad<T> {
     /// Returns a new [`StateLoad`] with the given data and cold load status.
-    pub fn new(data: T, is_cold: bool) -> Self {
+    #[inline]
+    pub const fn new(data: T, is_cold: bool) -> Self {
         Self { data, is_cold }
     }
 
     /// Maps the data of the [`StateLoad`] to a new value.
     ///
     /// Useful for transforming the data of the [`StateLoad`] without changing the cold load status.
+    #[inline]
     pub fn map<B, F>(self, f: F) -> StateLoad<B>
     where
         F: FnOnce(T) -> B,
@@ -412,7 +554,8 @@ pub struct AccountInfoLoad<'a> {
 
 impl<'a> AccountInfoLoad<'a> {
     /// Creates new [`AccountInfoLoad`] with the given account info, cold load status and empty status.
-    pub fn new(account: &'a AccountInfo, is_cold: bool, is_empty: bool) -> Self {
+    #[inline]
+    pub const fn new(account: &'a AccountInfo, is_cold: bool, is_empty: bool) -> Self {
         Self {
             account: Cow::Borrowed(account),
             is_cold,
@@ -423,6 +566,7 @@ impl<'a> AccountInfoLoad<'a> {
     /// Maps the account info of the [`AccountInfoLoad`] to a new [`StateLoad`].
     ///
     /// Useful for transforming the account info of the [`AccountInfoLoad`] and preserving the cold load status.
+    #[inline]
     pub fn into_state_load<F, O>(self, f: F) -> StateLoad<O>
     where
         F: FnOnce(Cow<'a, AccountInfo>) -> O,

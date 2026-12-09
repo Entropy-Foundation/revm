@@ -1,0 +1,53 @@
+[profile.default]
+src = "src"
+out = "out"
+libs = ["lib"]
+via_ir = true
+optimizer = true
+# Pin explicitly rather than relying on Foundry's implicit default of 200, so a future
+# change to that default can't silently change compiled bytecode and therefore every
+# CREATE2 genesis address derived from it.
+optimizer_runs = 200
+evm_version = "prague"
+# Fix the solc version to avoid breaking changes in the future.  See
+solc_version = "0.8.34"
+# Do not attach cryptographic hash of compilation to contract's deployed bytecode.
+bytecode_hash = "none"
+# Prevent the creation and inclusion of this CBOR metadata block.
+cbor_metadata = false
+
+# Raise the block gas limit from Forge's default 2^30 (~1 billion) to accommodate
+# MonitorCycleEndGas_BoundaryScan, which performs ~12 binary-search iterations over
+# [1, LARGE_CAPACITY = 4000] in a single test call — each iteration registers up to
+# LARGE_CAPACITY tasks at ~800 k gas each, ~23.8 billion gas per scan as measured.
+# Individual N-point tests stay under ~650 million gas, so this increase has no visible
+# effect on them.
+block_gas_limit = 30_000_000_000
+# Uncomment when running against supra chain
+
+#eth_rpc_url = "http://localhost:27000/rpc/v1/eth/wallet_integration"
+
+remappings = [
+    "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
+    "@openzeppelin/contracts-upgradeable/=lib/openzeppelin-contracts-upgradeable/contracts/",
+]
+# See more config options https://github.com/foundry-rs/foundry/blob/master/crates/config/README.md#all-options
+
+# Selected instead of [profile.default] for release builds (see select_foundry_profile
+# in crates/supra-extension/build_utils_impl.rs). Foundry merges [profile.default] as
+# the base for every other profile and layers this section's overrides on top.
+[profile.production]
+# Every genesis contract must fit under EIP-170's 24,576-byte limit (enforced by
+# load_contracts_bytecode's EIP170_DEPLOYED_CODE_LIMIT check in build_utils_impl.rs). Any
+# future fix to a facet, or to a library it inlines, is redeployed as a fresh facet that must
+# also fit (Entropy-Foundation/smr-moonshot#2772). RegistryViewFacet serves RegistryFacet's
+# views (Entropy-Foundation/smr-moonshot#4101) and CoreViewFacet serves CoreFacet's
+# (Entropy-Foundation/smr-moonshot#4989) to keep those two facets under it.
+#
+# 800 keeps that headroom rather than spending it on registry-call gas, which #4101 measured
+# at under 0.5%. CoreFacet is the largest contract in the genesis set: under the limit at 800
+# runs, over it from 10,000 runs up to solc's maximum runs value. RegistryFacet goes over it
+# from about 20,000 runs. Raising this value therefore needs both facets re-measured.
+optimizer_runs = 800
+
+

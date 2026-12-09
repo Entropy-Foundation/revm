@@ -1,10 +1,11 @@
 use context_interface::{
+    cfg::GasParams,
     result::{InvalidHeader, InvalidTransaction},
     transaction::{Transaction, TransactionType},
     Block, Cfg, ContextTr,
 };
 use core::cmp;
-use interpreter::gas::{self, InitialAndFloorGas};
+use interpreter::InitialAndFloorGas;
 use primitives::{eip4844, hardfork::SpecId, B256};
 
 /// Validates the execution environment including block and transaction parameters.
@@ -21,6 +22,21 @@ pub fn validate_env<CTX: ContextTr, ERROR: From<InvalidHeader> + From<InvalidTra
         return Err(InvalidHeader::ExcessBlobGasNotSet.into());
     }
     validate_tx_env::<CTX>(context, spec).map_err(Into::into)
+}
+
+/// Validate legacy transaction gas price against basefee.
+#[inline]
+pub const fn validate_legacy_gas_price(
+    gas_price: u128,
+    base_fee: Option<u128>,
+) -> Result<(), InvalidTransaction> {
+    // Gas price must be at least the basefee.
+    if let Some(base_fee) = base_fee {
+        if gas_price < base_fee {
+            return Err(InvalidTransaction::GasPriceLessThanBasefee);
+        }
+    }
+    Ok(())
 }
 
 /// Validate transaction that has EIP-1559 priority fee
@@ -44,6 +60,21 @@ pub fn validate_priority_fee_tx(
     }
 
     Ok(())
+}
+
+/// Validate priority fee for transactions that support EIP-1559 (Eip1559, Eip4844, Eip7702).
+#[inline]
+fn validate_priority_fee_for_tx<TX: Transaction>(
+    tx: TX,
+    base_fee: Option<u128>,
+    disable_priority_fee_check: bool,
+) -> Result<(), InvalidTransaction> {
+    validate_priority_fee_tx(
+        tx.max_fee_per_gas(),
+        tx.max_priority_fee_per_gas().unwrap_or_default(),
+        base_fee,
+        disable_priority_fee_check,
+    )
 }
 
 /// Validate EIP-4844 transaction.
@@ -92,10 +123,18 @@ pub fn validate_tx_env<CTX: ContextTr>(
     spec_id: SpecId,
 ) -> Result<(), InvalidTransaction> {
     // Check if the transaction's chain id is correct
-    let tx_type = context.tx().tx_type();
     let tx = context.tx();
+    let tx_type = tx.tx_type();
 
-    let base_fee = if context.cfg().is_base_fee_check_disabled() {
+    // The base fee is a floor only for a transaction that pays for its gas. An execution mode that
+    // charges none (a gasless automated task, a system transaction, a read-only call, genesis)
+    // offers no price to hold against it, so the check is skipped for it whatever its type; this
+    // is what lets Supra's system transactions carry the fixed-price EIP-2930 type at a zero price.
+    // A mode that does charge gas, including a paid automated task, is held to the floor as any
+    // user transaction is. `BASEFEE` itself is unaffected.
+    let base_fee = if context.cfg().is_base_fee_check_disabled()
+        || !context.cfg().execution_mode().charges_gas()
+    {
         None
     } else {
         Some(context.block().basefee() as u128)
@@ -116,61 +155,43 @@ pub fn validate_tx_env<CTX: ContextTr>(
         }
     }
 
-    // EIP-7825: Transaction Gas Limit Cap
-    let cap = context.cfg().tx_gas_limit_cap();
-    if tx.gas_limit() > cap {
-        return Err(InvalidTransaction::TxGasLimitGreaterThanCap {
-            gas_limit: tx.gas_limit(),
-            cap,
-        });
+    // tx gas cap is not enforced if state gas is enabled.
+    if !context.cfg().is_amsterdam_eip8037_enabled() {
+        // EIP-7825: Transaction Gas Limit Cap
+        let cap = context.cfg().tx_gas_limit_cap();
+        if tx.gas_limit() > cap {
+            return Err(InvalidTransaction::TxGasLimitGreaterThanCap {
+                gas_limit: tx.gas_limit(),
+                cap,
+            });
+        }
     }
 
     let disable_priority_fee_check = context.cfg().is_priority_fee_check_disabled();
 
     match tx_type {
         TransactionType::Legacy => {
-            // Gas price must be at least the basefee.
-            if let Some(base_fee) = base_fee {
-                if tx.gas_price() < base_fee {
-                    return Err(InvalidTransaction::GasPriceLessThanBasefee);
-                }
-            }
+            validate_legacy_gas_price(tx.gas_price(), base_fee)?;
         }
         TransactionType::Eip2930 => {
             // Enabled in BERLIN hardfork
             if !spec_id.is_enabled_in(SpecId::BERLIN) {
                 return Err(InvalidTransaction::Eip2930NotSupported);
             }
-
-            // Gas price must be at least the basefee.
-            if let Some(base_fee) = base_fee {
-                if tx.gas_price() < base_fee {
-                    return Err(InvalidTransaction::GasPriceLessThanBasefee);
-                }
-            }
+            validate_legacy_gas_price(tx.gas_price(), base_fee)?;
         }
         TransactionType::Eip1559 => {
             if !spec_id.is_enabled_in(SpecId::LONDON) {
                 return Err(InvalidTransaction::Eip1559NotSupported);
             }
-            validate_priority_fee_tx(
-                tx.max_fee_per_gas(),
-                tx.max_priority_fee_per_gas().unwrap_or_default(),
-                base_fee,
-                disable_priority_fee_check,
-            )?;
+            validate_priority_fee_for_tx(tx, base_fee, disable_priority_fee_check)?;
         }
         TransactionType::Eip4844 => {
             if !spec_id.is_enabled_in(SpecId::CANCUN) {
                 return Err(InvalidTransaction::Eip4844NotSupported);
             }
 
-            validate_priority_fee_tx(
-                tx.max_fee_per_gas(),
-                tx.max_priority_fee_per_gas().unwrap_or_default(),
-                base_fee,
-                disable_priority_fee_check,
-            )?;
+            validate_priority_fee_for_tx(tx, base_fee, disable_priority_fee_check)?;
 
             validate_eip4844_tx(
                 tx.blob_versioned_hashes(),
@@ -185,12 +206,7 @@ pub fn validate_tx_env<CTX: ContextTr>(
                 return Err(InvalidTransaction::Eip7702NotSupported);
             }
 
-            validate_priority_fee_tx(
-                tx.max_fee_per_gas(),
-                tx.max_priority_fee_per_gas().unwrap_or_default(),
-                base_fee,
-                disable_priority_fee_check,
-            )?;
+            validate_priority_fee_for_tx(tx, base_fee, disable_priority_fee_check)?;
 
             let auth_list_len = tx.authorization_list_len();
             // The transaction is considered invalid if the length of authorization_list is zero.
@@ -204,6 +220,8 @@ pub fn validate_tx_env<CTX: ContextTr>(
     };
 
     // Check if gas_limit is more than block_gas_limit
+    // TODO(eip8037) should we enforce to `min(tx.gas_limit(), 16M) < block.gas_limit`?
+    // This would enforce that regular gas is constrained.
     if !context.cfg().is_block_gas_limit_disabled() && tx.gas_limit() > context.block().gas_limit()
     {
         return Err(InvalidTransaction::CallerGasLimitMoreThanBlock);
@@ -212,42 +230,94 @@ pub fn validate_tx_env<CTX: ContextTr>(
     // EIP-3860: Limit and meter initcode. Still valid with EIP-7907 and increase of initcode size.
     if spec_id.is_enabled_in(SpecId::SHANGHAI)
         && tx.kind().is_create()
-        && context.tx().input().len() > context.cfg().max_initcode_size()
+        && tx.input().len() > context.cfg().max_initcode_size()
     {
         return Err(InvalidTransaction::CreateInitCodeSizeLimit);
+    }
+
+    // Check that the transaction's nonce is not at the maximum value.
+    // Incrementing the nonce would overflow. Can't happen in the real world.
+    if tx.nonce() == u64::MAX {
+        return Err(InvalidTransaction::NonceOverflowInTransaction);
     }
 
     Ok(())
 }
 
-/// Validate initial transaction gas.
+/// Validate initial transaction gas using the default [`GasParams`] for the given [`SpecId`].
+///
+/// For custom gas parameters (e.g. configured on the context), use
+/// [`validate_initial_tx_gas_with_gas_params`].
+#[allow(clippy::too_many_arguments)]
 pub fn validate_initial_tx_gas(
     tx: impl Transaction,
     spec: SpecId,
     is_eip7623_disabled: bool,
+    is_amsterdam_eip8037_enabled: bool,
+    tx_gas_limit_cap: u64,
+    eip2780: Option<context_interface::cfg::gas_params::Eip2780TxInfo>,
 ) -> Result<InitialAndFloorGas, InvalidTransaction> {
-    let mut gas = gas::calculate_initial_tx_gas_for_tx(&tx, spec);
+    validate_initial_tx_gas_with_gas_params(
+        tx,
+        spec,
+        &GasParams::new_spec(spec),
+        is_eip7623_disabled,
+        is_amsterdam_eip8037_enabled,
+        tx_gas_limit_cap,
+        eip2780,
+    )
+}
+
+/// Validate initial transaction gas using the provided [`GasParams`].
+#[allow(clippy::too_many_arguments)]
+pub fn validate_initial_tx_gas_with_gas_params(
+    tx: impl Transaction,
+    spec: SpecId,
+    gas_params: &GasParams,
+    is_eip7623_disabled: bool,
+    is_amsterdam_eip8037_enabled: bool,
+    tx_gas_limit_cap: u64,
+    eip2780: Option<context_interface::cfg::gas_params::Eip2780TxInfo>,
+) -> Result<InitialAndFloorGas, InvalidTransaction> {
+    let mut gas = gas_params.initial_tx_gas_for_tx(&tx, eip2780);
 
     if is_eip7623_disabled {
-        gas.floor_gas = 0
+        gas.set_floor_gas(0);
+    }
+
+    if !is_amsterdam_eip8037_enabled {
+        gas.set_initial_state_gas(0);
     }
 
     // Additional check to see if limit is big enough to cover initial gas.
-    if gas.initial_gas > tx.gas_limit() {
+    if gas.initial_total_gas() > tx.gas_limit() {
         return Err(InvalidTransaction::CallGasCostMoreThanGasLimit {
             gas_limit: tx.gas_limit(),
-            initial_gas: gas.initial_gas,
+            initial_gas: gas.initial_total_gas(),
         });
     }
 
     // EIP-7623: Increase calldata cost
     // floor gas should be less than gas limit.
-    if spec.is_enabled_in(SpecId::PRAGUE) && gas.floor_gas > tx.gas_limit() {
+    if spec.is_enabled_in(SpecId::PRAGUE) && gas.floor_gas() > tx.gas_limit() {
         return Err(InvalidTransaction::GasFloorMoreThanGasLimit {
-            gas_floor: gas.floor_gas,
+            gas_floor: gas.floor_gas(),
             gas_limit: tx.gas_limit(),
         });
     };
+
+    // EIP-8037: Regular gas is capped at TX_MAX_GAS_LIMIT.
+    // Validate that both intrinsic regular gas and floor gas fit within the cap.
+    // State gas is excluded — it uses its own reservoir.
+    if is_amsterdam_eip8037_enabled && tx.gas_limit() > tx_gas_limit_cap {
+        let min_regular_gas = gas.initial_regular_gas().max(gas.floor_gas());
+        if min_regular_gas > tx_gas_limit_cap {
+            return Err(InvalidTransaction::GasFloorMoreThanGasLimit {
+                gas_floor: min_regular_gas,
+                gas_limit: tx_gas_limit_cap,
+            });
+        }
+    }
 
     Ok(gas)
 }
@@ -260,9 +330,327 @@ mod tests {
         result::{EVMError, ExecutionResult, HaltReason, InvalidTransaction, Output},
         Context, ContextTr, TxEnv,
     };
+    use context_interface::{ExecutionMode, TransactionType};
     use database::{CacheDB, EmptyDB};
-    use primitives::{address, eip3860, eip7907, hardfork::SpecId, Bytes, TxKind, B256};
+    use primitives::supra_constants::VM_SIGNER;
+    use primitives::{address, eip3860, eip7954, hardfork::SpecId, Address, Bytes, TxKind, B256};
     use state::{AccountInfo, Bytecode};
+
+    /// Base fee of the block the fee-floor tests run in; every gas price below is compared to it.
+    const BLOCK_BASE_FEE: u64 = 100;
+
+    /// Executes an EIP-2930 call offering `gas_price` under `mode` in a block whose base fee is
+    /// [`BLOCK_BASE_FEE`], with the base-fee check otherwise enabled.
+    fn transact_eip2930(
+        mode: ExecutionMode,
+        gas_price: u128,
+    ) -> Result<ExecutionResult, EVMError<core::convert::Infallible>> {
+        // A system transaction must come from the reserved VM signer; every other mode here runs
+        // from the default caller.
+        let caller = if mode == ExecutionMode::System {
+            VM_SIGNER
+        } else {
+            Address::ZERO
+        };
+        let ctx = Context::mainnet()
+            .modify_cfg_chained(|c| c.execution_mode = mode)
+            .modify_block_chained(|b| b.basefee = BLOCK_BASE_FEE)
+            .with_db(CacheDB::<EmptyDB>::default());
+        let mut evm = ctx.build_mainnet();
+        evm.transact_commit(
+            TxEnv::builder()
+                .caller(caller)
+                .tx_type(Some(TransactionType::Eip2930 as u8))
+                .chain_id(Some(1))
+                .gas_price(gas_price)
+                .kind(TxKind::Call(address!(
+                    "0x5355500000000000000000000000000000000001"
+                )))
+                .build()
+                .expect("a complete EIP-2930 call environment builds"),
+        )
+    }
+
+    /// Every execution mode that charges no gas runs a fixed-price transaction priced below the
+    /// base fee, such as a gasless system transaction at a price of zero.
+    #[test]
+    fn base_fee_floor_is_skipped_for_modes_that_charge_no_gas() {
+        for mode in [
+            ExecutionMode::AutomatedGasless,
+            ExecutionMode::System,
+            ExecutionMode::ReadOnly,
+            ExecutionMode::Genesis,
+        ] {
+            assert!(!mode.charges_gas());
+            let result = transact_eip2930(mode, 0);
+            assert!(
+                matches!(result, Ok(ExecutionResult::Success { .. })),
+                "{mode:?}: {result:?}"
+            );
+        }
+    }
+
+    /// A mode that charges gas is held to the base fee: a price below it is refused, and a price
+    /// at it runs.
+    #[test]
+    fn base_fee_floor_applies_to_modes_that_charge_gas() {
+        for mode in [ExecutionMode::User, ExecutionMode::Automated] {
+            assert!(mode.charges_gas());
+            let below = transact_eip2930(mode, u128::from(BLOCK_BASE_FEE) - 1);
+            assert!(
+                matches!(
+                    below,
+                    Err(EVMError::Transaction(
+                        InvalidTransaction::GasPriceLessThanBasefee
+                    ))
+                ),
+                "{mode:?} below the base fee: {below:?}"
+            );
+        }
+        // At the floor the price is acceptable; the caller holds no balance, so a mode that
+        // charges gas then fails on funds, not on the price.
+        let at = transact_eip2930(ExecutionMode::User, u128::from(BLOCK_BASE_FEE));
+        assert!(
+            !matches!(
+                at,
+                Err(EVMError::Transaction(
+                    InvalidTransaction::GasPriceLessThanBasefee
+                ))
+            ),
+            "at the base fee: {at:?}"
+        );
+    }
+
+    /// The EIP-7623 floor does not limit a transaction in a mode that charges no gas: a gas limit
+    /// that covers the standard cost but not the floor is accepted, where a user transaction with
+    /// the same limit is refused.
+    #[test]
+    fn gas_floor_does_not_limit_modes_that_charge_no_gas() {
+        // 4,000 non-zero calldata bytes cost 21,000 + 16 * 4,000 = 85,000, below the floor of
+        // 21,000 + 10 * 4 * 4,000 = 181,000. The gas limit covers the first and not the second.
+        const CALLDATA_LEN: u64 = 4_000;
+        const STANDARD_COST: u64 = 21_000 + 16 * CALLDATA_LEN;
+        const GAS_LIMIT: u64 = 100_000;
+        let transact = |mode: ExecutionMode| {
+            let caller = if mode == ExecutionMode::System {
+                VM_SIGNER
+            } else {
+                Address::ZERO
+            };
+            let mut evm = Context::mainnet()
+                .modify_cfg_chained(|c| c.execution_mode = mode)
+                .with_db(CacheDB::<EmptyDB>::default())
+                .build_mainnet();
+            evm.transact_commit(
+                TxEnv::builder()
+                    .caller(caller)
+                    .gas_limit(GAS_LIMIT)
+                    .kind(TxKind::Call(address!(
+                        "0x1000000000000000000000000000000000000000"
+                    )))
+                    .data(Bytes::from(vec![0xff; CALLDATA_LEN as usize]))
+                    .build()
+                    .expect("a complete call environment builds"),
+            )
+        };
+
+        let user = transact(ExecutionMode::User);
+        assert!(
+            matches!(
+                user,
+                Err(EVMError::Transaction(
+                    InvalidTransaction::GasFloorMoreThanGasLimit { .. }
+                ))
+            ),
+            "{user:?}"
+        );
+
+        for mode in [
+            ExecutionMode::AutomatedGasless,
+            ExecutionMode::System,
+            ExecutionMode::ReadOnly,
+            ExecutionMode::Genesis,
+        ] {
+            let result = transact(mode).unwrap_or_else(|error| panic!("{mode:?}: {error:?}"));
+            assert!(result.is_success(), "{mode:?}: {result:?}");
+            assert_eq!(result.tx_gas_used(), STANDARD_COST, "{mode:?}");
+            assert_eq!(result.gas().floor_gas(), 0, "{mode:?}");
+        }
+    }
+
+    /// A mode that charges no gas accounts for its gas as a user transaction does, the EIP-3529
+    /// refund cap included, and moves no fee: the caller is not reimbursed and the beneficiary is
+    /// not rewarded, whatever the gas price.
+    #[test]
+    fn modes_that_charge_no_gas_cap_the_refund_and_move_no_fee() {
+        use primitives::U256;
+
+        // Clearing a set slot costs 5,000 gas (a cold SSTORE reset) and refunds 4,800, so the
+        // refund of clearing ten slots is above the cap of a fifth of the gas spent.
+        const SLOTS: u8 = 10;
+        const UNCAPPED_REFUND: u64 = 4_800 * SLOTS as u64;
+        const BALANCE: u64 = 1_000;
+        let callee = address!("0x1000000000000000000000000000000000000000");
+        let beneficiary = address!("0x2000000000000000000000000000000000000000");
+        let mut code = Vec::new();
+        for slot in 0..SLOTS {
+            code.extend([opcode::PUSH1, 0, opcode::PUSH1, slot, opcode::SSTORE]);
+        }
+        code.push(opcode::STOP);
+        let code = Bytecode::new_raw(code.into());
+
+        let transact = |mode: ExecutionMode, gas_price: u128| {
+            let caller = if mode == ExecutionMode::System {
+                VM_SIGNER
+            } else {
+                Address::ZERO
+            };
+            let mut evm = Context::mainnet()
+                .modify_cfg_chained(|c| c.execution_mode = mode)
+                .modify_block_chained(|b| b.beneficiary = beneficiary)
+                .with_db(CacheDB::<EmptyDB>::default())
+                .build_mainnet();
+            evm.db_mut().insert_account_info(
+                caller,
+                AccountInfo::default().with_balance(U256::from(BALANCE)),
+            );
+            evm.db_mut()
+                .insert_account_info(callee, AccountInfo::default().with_code(code.clone()));
+            for slot in 0..SLOTS {
+                evm.db_mut()
+                    .insert_account_storage(callee, U256::from(slot), U256::from(1))
+                    .expect("the in-memory database accepts storage");
+            }
+            let outcome = evm
+                .transact(
+                    TxEnv::builder()
+                        .caller(caller)
+                        .gas_limit(1_000_000)
+                        .gas_price(gas_price)
+                        .kind(TxKind::Call(callee))
+                        .build()
+                        .expect("a complete call environment builds"),
+                )
+                .unwrap_or_else(|error| panic!("{mode:?}: {error:?}"));
+            assert!(outcome.result.is_success(), "{mode:?}: {outcome:?}");
+            (caller, outcome)
+        };
+
+        let (_, user) = transact(ExecutionMode::User, 0);
+        let user_gas = user.result.gas();
+        assert_eq!(
+            user_gas.inner_refunded(),
+            user_gas.total_gas_spent() / 5,
+            "the refund is capped"
+        );
+        assert!(user_gas.inner_refunded() < UNCAPPED_REFUND);
+
+        // ReadOnly is left out: a run that writes storage is refused in that mode.
+        for mode in [
+            ExecutionMode::AutomatedGasless,
+            ExecutionMode::System,
+            ExecutionMode::Genesis,
+        ] {
+            let (caller, outcome) = transact(mode, 20_000_000_000);
+            let gas = outcome.result.gas();
+            assert_eq!(
+                gas.total_gas_spent(),
+                user_gas.total_gas_spent(),
+                "{mode:?}"
+            );
+            assert_eq!(gas.inner_refunded(), user_gas.inner_refunded(), "{mode:?}");
+            assert_eq!(gas.tx_gas_used(), user_gas.tx_gas_used(), "{mode:?}");
+            assert_eq!(gas.floor_gas(), 0, "{mode:?}");
+            assert_eq!(
+                outcome.state[&caller].info.balance,
+                U256::from(BALANCE),
+                "{mode:?}: the caller is neither charged nor reimbursed"
+            );
+            assert!(
+                outcome
+                    .state
+                    .get(&beneficiary)
+                    .is_none_or(|account| account.info.balance.is_zero()),
+                "{mode:?}: the beneficiary is not rewarded"
+            );
+        }
+    }
+
+    /// A mode that charges no gas deducts no fee from the caller, whatever the gas price, but the
+    /// caller must still hold the value the transaction transfers.
+    #[test]
+    fn modes_that_charge_no_gas_require_the_value_and_deduct_no_fee() {
+        use primitives::U256;
+
+        const BALANCE: u64 = 1_000;
+        let callee = address!("0x1000000000000000000000000000000000000000");
+        let transact = |mode: ExecutionMode, value: u64| {
+            let caller = if mode == ExecutionMode::System {
+                VM_SIGNER
+            } else {
+                Address::ZERO
+            };
+            let ctx = Context::mainnet()
+                .modify_cfg_chained(|c| c.execution_mode = mode)
+                .with_db(CacheDB::<EmptyDB>::default());
+            let mut evm = ctx.build_mainnet();
+            evm.db_mut().insert_account_info(
+                caller,
+                AccountInfo::new(U256::from(BALANCE), 0, B256::ZERO, Bytecode::new()),
+            );
+            let result = evm.transact(
+                TxEnv::builder()
+                    .caller(caller)
+                    .gas_limit(100_000)
+                    .gas_price(20_000_000_000u128)
+                    .kind(TxKind::Call(callee))
+                    .value(U256::from(value))
+                    .build()
+                    .expect("a complete call environment builds"),
+            );
+            (caller, result)
+        };
+
+        for mode in [
+            ExecutionMode::AutomatedGasless,
+            ExecutionMode::System,
+            ExecutionMode::ReadOnly,
+            ExecutionMode::Genesis,
+        ] {
+            let (_, result) = transact(mode, BALANCE + 1);
+            assert!(
+                matches!(
+                    result,
+                    Err(EVMError::Transaction(
+                        InvalidTransaction::LackOfFundForMaxFee { .. }
+                    ))
+                ),
+                "{mode:?}: {result:?}"
+            );
+        }
+
+        // ReadOnly is left out here: a run that transfers value changes a balance, which that mode
+        // refuses.
+        for mode in [
+            ExecutionMode::AutomatedGasless,
+            ExecutionMode::System,
+            ExecutionMode::Genesis,
+        ] {
+            let (caller, result) = transact(mode, BALANCE);
+            let outcome = result.unwrap_or_else(|error| panic!("{mode:?}: {error:?}"));
+            assert!(outcome.result.is_success(), "{mode:?}: {outcome:?}");
+            assert_eq!(
+                outcome.state[&caller].info.balance,
+                U256::ZERO,
+                "{mode:?}: the caller pays the value and no fee"
+            );
+            assert_eq!(
+                outcome.state[&callee].info.balance,
+                U256::from(BALANCE),
+                "{mode:?}"
+            );
+        }
+    }
 
     fn deploy_contract(
         bytecode: Bytes,
@@ -271,9 +659,10 @@ mod tests {
         let ctx = Context::mainnet()
             .modify_cfg_chained(|c| {
                 if let Some(spec_id) = spec_id {
-                    c.spec = spec_id;
+                    c.set_spec_and_mainnet_gas_params(spec_id);
                 }
             })
+            .modify_block_chained(|block| block.gas_limit = 100_000_000)
             .with_db(CacheDB::<EmptyDB>::default());
 
         let mut evm = ctx.build_mainnet();
@@ -308,10 +697,10 @@ mod tests {
     }
 
     #[test]
-    fn test_eip7907_initcode_size_limit_failure_osaka() {
-        let large_bytecode = vec![opcode::STOP; eip7907::MAX_INITCODE_SIZE + 1];
+    fn test_eip7954_initcode_size_limit_failure_amsterdam() {
+        let large_bytecode = vec![opcode::STOP; eip7954::MAX_INITCODE_SIZE + 1];
         let bytecode: Bytes = large_bytecode.into();
-        let result = deploy_contract(bytecode, Some(SpecId::OSAKA));
+        let result = deploy_contract(bytecode, Some(SpecId::AMSTERDAM));
         assert!(matches!(
             result,
             Err(EVMError::Transaction(
@@ -321,19 +710,50 @@ mod tests {
     }
 
     #[test]
-    fn test_eip7907_code_size_limit_failure() {
-        // EIP-7907: MAX_CODE_SIZE = 0x40000
-        // use the simplest method to return a contract code size greater than 0x40000
-        // PUSH3 0x40001 (greater than 0x40000) - return size
+    fn test_eip7954_initcode_size_limit_success_amsterdam() {
+        let large_bytecode = vec![opcode::STOP; eip7954::MAX_INITCODE_SIZE];
+        let bytecode: Bytes = large_bytecode.into();
+        let result = deploy_contract(bytecode, Some(SpecId::AMSTERDAM));
+        assert!(matches!(result, Ok(ExecutionResult::Success { .. })));
+    }
+
+    #[test]
+    fn test_eip7954_initcode_between_old_and_new_limit() {
+        // Size between old limit (0xC000) and new limit (0x20000):
+        // should fail pre-Amsterdam, succeed at Amsterdam
+        let size = eip3860::MAX_INITCODE_SIZE + 1; // 0xC001
+        let large_bytecode = vec![opcode::STOP; size];
+
+        // Pre-Amsterdam (Prague): should fail
+        let bytecode: Bytes = large_bytecode.clone().into();
+        let result = deploy_contract(bytecode, Some(SpecId::PRAGUE));
+        assert!(matches!(
+            result,
+            Err(EVMError::Transaction(
+                InvalidTransaction::CreateInitCodeSizeLimit
+            ))
+        ));
+
+        // Amsterdam: should succeed
+        let bytecode: Bytes = large_bytecode.into();
+        let result = deploy_contract(bytecode, Some(SpecId::AMSTERDAM));
+        assert!(matches!(result, Ok(ExecutionResult::Success { .. })));
+    }
+
+    #[test]
+    fn test_eip7954_code_size_limit_failure() {
+        // EIP-7954: MAX_CODE_SIZE = 0x10000
+        // use the simplest method to return a contract code size greater than 0x10000
+        // PUSH3 0x10001 (greater than 0x10000) - return size
         // PUSH1 0x00 - memory position 0
         // RETURN - return uninitialized memory, will be filled with 0
         let init_code = vec![
-            0x62, 0x04, 0x00, 0x01, // PUSH3 0x40001 (greater than 0x40000)
+            0x62, 0x01, 0x00, 0x01, // PUSH3 0x10001 (greater than 0x10000)
             0x60, 0x00, // PUSH1 0
             0xf3, // RETURN
         ];
         let bytecode: Bytes = init_code.into();
-        let result = deploy_contract(bytecode, Some(SpecId::OSAKA));
+        let result = deploy_contract(bytecode, Some(SpecId::AMSTERDAM));
         assert!(
             matches!(
                 result,
