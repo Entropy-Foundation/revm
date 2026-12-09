@@ -151,9 +151,34 @@ pub struct CfgEnv<SPEC = SpecId> {
     ///
     /// By default, it is set to `false`.
     pub enable_amsterdam_eip2780: bool,
-    /// Disables EIP-7708 (ETH transfers emit logs).
+    /// Disables [EIP-7708] (value transfers emit logs).
+    ///
+    /// When unset, EIP-7708 applies while [EIP-8246] applies, which is at Cancun and every later
+    /// spec unless [`Self::amsterdam_eip8246_disabled`] is set: every non-zero value transfer to a
+    /// different account emits a log, namely the transaction's value, a `CALL` with value, the
+    /// endowment of a `CREATE` or `CREATE2`, and the balance a `SELFDESTRUCT` moves to another
+    /// account. The log is emitted by `0xfffffffffffffffffffffffffffffffffffffffe`; its topics are
+    /// the ERC-20 `Transfer(address,address,uint256)` signature and the sender and recipient
+    /// left-padded to 32 bytes, and its data is the amount as a big-endian `uint256`. The
+    /// transaction's value log precedes every other log of the transaction, and a reverted frame
+    /// drops the logs of its transfers. Fees emit no log. With
+    /// [`Self::amsterdam_eip8246_delayed_clear_disabled`] set, an account still marked
+    /// self-destructed when the state is committed is deleted with its balance, and no log records
+    /// that. Where EIP-8246 does not apply, below Cancun or with
+    /// [`Self::amsterdam_eip8246_disabled`] set, no transfer log is emitted and this flag has no
+    /// effect.
+    ///
+    /// When set, no transfer log is emitted at any spec.
+    ///
+    /// The journal reads this flag when the configuration is synchronised to it, which
+    /// `Context::new`, `Context::with_cfg`, `Context::modify_cfg`, `Context::modify_cfg_chained`,
+    /// `Context::with_db`, `Context::with_ref_db` and `Context::with_new_journal` do. Writing the
+    /// field on a context's `cfg` directly afterwards does not change the journal.
     ///
     /// By default, it is set to `false`.
+    ///
+    /// [EIP-7708]: https://eips.ethereum.org/EIPS/eip-7708
+    /// [EIP-8246]: https://eips.ethereum.org/EIPS/eip-8246
     pub amsterdam_eip7708_disabled: bool,
     /// Disables [EIP-8246] (`SELFDESTRUCT` does not burn the balance).
     ///

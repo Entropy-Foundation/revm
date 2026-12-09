@@ -23,8 +23,8 @@ use revm::{
     handler::{EthPrecompiles, PrecompileProvider},
     interpreter::{CallInputs, InterpreterResult},
     precompile::{
-        EthPrecompileOutput, Precompile, PrecompileId, PrecompileOutput, PrecompileResult,
-        Precompiles,
+        EthPrecompileOutput, Precompile, PrecompileHalt, PrecompileId, PrecompileOutput,
+        PrecompileResult, Precompiles,
     },
     primitives::{
         address, b256,
@@ -40,11 +40,16 @@ use std::{convert::Infallible, sync::OnceLock};
 /// A reserved address with a precompile registered by [`precompiles`] that
 /// [`TestPrecompiles`] declares value-accepting. It stands in for a node-defined precompile that
 /// accounts for the value it receives.
-const RESERVED_PRECOMPILE: Address = u64_to_address(0x5355_5002);
+pub(crate) const RESERVED_PRECOMPILE: Address = u64_to_address(0x5355_5002);
 
 /// A reserved address with a precompile registered by [`precompiles`] that does not accept
 /// value. It stands in for a node-defined precompile that only reads.
 const RESERVED_READ_ONLY_PRECOMPILE: Address = u64_to_address(0x5355_5003);
+
+/// Reserved addresses with precompiles registered by [`precompiles`] that [`TestPrecompiles`]
+/// declares value-accepting and that revert and halt, respectively, on every call.
+pub(crate) const RESERVED_REVERTING_PRECOMPILE: Address = u64_to_address(0x5355_5008);
+pub(crate) const RESERVED_HALTING_PRECOMPILE: Address = u64_to_address(0x5355_5009);
 
 /// The last address of the reserved range. Nothing is registered there.
 const RESERVED_UNASSIGNED: Address = u64_to_address(0x5355_50FF);
@@ -98,13 +103,23 @@ const ALL_MODES: [ExecutionMode; 6] = [
 
 /// The Prague precompile set, which includes the transaction-hash precompile, with precompiles
 /// added at [`RESERVED_PRECOMPILE`] and [`RESERVED_READ_ONLY_PRECOMPILE`] that return no output
-/// and accept any input.
-fn precompiles() -> &'static Precompiles {
+/// and accept any input, and at [`RESERVED_REVERTING_PRECOMPILE`] and
+/// [`RESERVED_HALTING_PRECOMPILE`] that revert and halt on any input.
+pub(crate) fn precompiles() -> &'static Precompiles {
     static PRECOMPILES: OnceLock<Precompiles> = OnceLock::new();
     PRECOMPILES.get_or_init(|| {
         fn accept(_input: &[u8], _gas_limit: u64, reservoir: u64) -> PrecompileResult {
             Ok(PrecompileOutput::from_eth_result(
                 Ok(EthPrecompileOutput::new(0, Bytes::new())),
+                reservoir,
+            ))
+        }
+        fn revert(_input: &[u8], _gas_limit: u64, reservoir: u64) -> PrecompileResult {
+            Ok(PrecompileOutput::revert(0, Bytes::new(), reservoir))
+        }
+        fn halt(_input: &[u8], _gas_limit: u64, reservoir: u64) -> PrecompileResult {
+            Ok(PrecompileOutput::halt(
+                PrecompileHalt::Other("halting test precompile".into()),
                 reservoir,
             ))
         }
@@ -120,16 +135,27 @@ fn precompiles() -> &'static Precompiles {
                 RESERVED_READ_ONLY_PRECOMPILE,
                 accept,
             ),
+            Precompile::new(
+                PrecompileId::custom("reserved-reverting-test"),
+                RESERVED_REVERTING_PRECOMPILE,
+                revert,
+            ),
+            Precompile::new(
+                PrecompileId::custom("reserved-halting-test"),
+                RESERVED_HALTING_PRECOMPILE,
+                halt,
+            ),
         ]);
         precompiles
     })
 }
 
-/// [`EthPrecompiles`] over [`precompiles`], with [`RESERVED_PRECOMPILE`] declared
+/// [`EthPrecompiles`] over [`precompiles`], with [`RESERVED_PRECOMPILE`],
+/// [`RESERVED_REVERTING_PRECOMPILE`] and [`RESERVED_HALTING_PRECOMPILE`] declared
 /// value-accepting, as a node's provider declares its settlement precompile. Every other method
 /// is delegated unchanged, so the remaining reserved precompiles keep the default of accepting
 /// no value.
-struct TestPrecompiles(EthPrecompiles);
+pub(crate) struct TestPrecompiles(pub(crate) EthPrecompiles);
 
 impl<CTX: ContextTr> PrecompileProvider<CTX> for TestPrecompiles {
     type Output = InterpreterResult;
@@ -155,7 +181,12 @@ impl<CTX: ContextTr> PrecompileProvider<CTX> for TestPrecompiles {
     }
 
     fn accepts_value(&self, address: &Address) -> bool {
-        *address == RESERVED_PRECOMPILE
+        [
+            RESERVED_PRECOMPILE,
+            RESERVED_REVERTING_PRECOMPILE,
+            RESERVED_HALTING_PRECOMPILE,
+        ]
+        .contains(address)
     }
 }
 

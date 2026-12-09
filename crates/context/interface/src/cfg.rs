@@ -190,7 +190,22 @@ pub trait Cfg {
     /// Returns whether the fee charge is disabled.
     fn is_fee_charge_disabled(&self) -> bool;
 
-    /// Returns whether EIP-7708 (ETH transfers emit logs) is disabled.
+    /// Returns whether [EIP-7708] (value transfers emit logs) is disabled.
+    ///
+    /// When it returns `false`, EIP-7708 applies while [EIP-8246] applies, which is at Cancun and
+    /// every later spec unless [`Self::is_eip8246_disabled`] returns `true`: every non-zero value
+    /// transfer to a different account emits a log, namely the transaction's value, a `CALL` with
+    /// value, the endowment of a `CREATE` or `CREATE2`, and the balance a `SELFDESTRUCT` moves to
+    /// another account. Fees emit no log. When
+    /// [`Self::is_eip8246_delayed_clear_disabled`] returns `true`, an account still marked
+    /// self-destructed when the state is committed is deleted with its balance, and no log
+    /// records that.
+    ///
+    /// When it returns `true`, no transfer log is emitted. Where EIP-8246 does not apply, below
+    /// Cancun or with EIP-8246 disabled, EIP-7708 does not apply either, whatever this returns.
+    ///
+    /// [EIP-7708]: https://eips.ethereum.org/EIPS/eip-7708
+    /// [EIP-8246]: https://eips.ethereum.org/EIPS/eip-8246
     fn is_eip7708_disabled(&self) -> bool;
 
     /// Returns whether [EIP-8246] (`SELFDESTRUCT` does not burn the balance) is disabled.

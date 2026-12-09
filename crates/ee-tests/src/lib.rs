@@ -34,6 +34,9 @@ mod history_storage;
 mod eip8246;
 
 #[cfg(test)]
+mod eip7708;
+
+#[cfg(test)]
 mod eip2780;
 
 #[cfg(test)]

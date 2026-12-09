@@ -249,7 +249,10 @@ impl EthFrame<EthInterpreter> {
                 // Precompiles don't use reservoir gas, but the first frame carries it.
                 ctx.journal_mut().checkpoint_commit();
             } else {
-                // clone logs that precompile created, only possible with custom precompiles.
+                // Copy the logs written since the checkpoint before reverting them: the logs a
+                // custom precompile created, and the EIP-7708 transfer log of the value this frame
+                // transferred to the precompile. Inspectors receive them through
+                // `precompile_call_logs`; the transaction's logs do not include them.
                 // checkpoint.log_i will be always correct.
                 logs = ctx.journal_mut().logs()[checkpoint.log_i..].to_vec();
                 ctx.journal_mut().checkpoint_revert(checkpoint);
