@@ -5,7 +5,9 @@ use revm::{
     context::{CfgEnv, ContextTr, TxEnv},
     context_interface::{
         cfg::ExecutionMode,
+        result::EVMError,
         transaction::{Authorization, RecoveredAuthority, RecoveredAuthorization, TransactionType},
+        JournalTr,
     },
     database::{BenchmarkDB, BENCH_CALLER, BENCH_TARGET},
     primitives::{address, b256, hardfork::SpecId, Bytes, TxKind, KECCAK_EMPTY, U256},
@@ -205,6 +207,59 @@ fn test_read_only_discard_of_first_touch_is_fully_undone() {
     );
 }
 
+/// A run in `ExecutionMode::ReadOnly` that writes storage is refused with the typed
+/// `EVMError::ReadOnlyStateMutation`, which names the run's nonce, and not with a custom error
+/// text: a consumer such as the automation registry tells this refusal from every other error by
+/// its variant (smr-moonshot#5453). The run's write is discarded with it.
+#[test]
+fn test_read_only_storage_write_is_refused_with_its_own_error() {
+    // SSTORE(0, 1), then STOP.
+    let sstore_bytecode: &[u8] = &[
+        opcode::PUSH1,
+        0x01,
+        opcode::PUSH1,
+        0x00,
+        opcode::SSTORE,
+        opcode::STOP,
+    ];
+    let mut evm = Context::mainnet()
+        .modify_cfg_chained(|cfg| {
+            cfg.set_spec_and_mainnet_gas_params(SpecId::CANCUN);
+            cfg.execution_mode = ExecutionMode::ReadOnly;
+        })
+        .with_db(BenchmarkDB::new_bytecode(Bytecode::new_legacy(
+            sstore_bytecode.into(),
+        )))
+        .build_mainnet();
+
+    let err = evm
+        .transact_one(TxEnv::builder_for_bench().build_fill())
+        .expect_err("a ReadOnly run that writes storage is refused");
+    assert_eq!(
+        err,
+        EVMError::ReadOnlyStateMutation {
+            transaction_nonce: 0
+        }
+    );
+    // The display text names the mode, the refusal and the run, for log lines.
+    assert_eq!(
+        err.to_string(),
+        "Execution in ReadOnly mode attempted state mutation: transaction_nonce=0"
+    );
+
+    // The write was discarded with the run: the slot reads 0 as the next run would read it, from
+    // the journal or, where the journal no longer holds the account, from the database.
+    let journal = evm.ctx.journal_mut();
+    journal
+        .load_account(BENCH_TARGET)
+        .expect("the benchmark database answers every read");
+    let slot = journal
+        .sload(BENCH_TARGET, U256::ZERO)
+        .expect("the benchmark database answers every read")
+        .data;
+    assert_eq!(slot, U256::ZERO, "the refused write must not persist");
+}
+
 /// Regression test: `apply_eip7702_auth_list` mutates the authority account's
 /// `info.code`/`info.code_hash`/`info.nonce` directly. In `ExecutionMode::ReadOnly`
 /// (e.g. an automation-task predicate check), these mutations must be fully
@@ -249,7 +304,7 @@ fn test_read_only_eip7702_auth_list_is_fully_discarded() {
     // silently succeed.
     let err = evm.transact_one(tx).unwrap_err();
     assert!(
-        err.to_string().contains("attempted state mutation"),
+        matches!(err, EVMError::ReadOnlyStateMutation { .. }),
         "expected a ReadOnly state-mutation error, got: {err}"
     );
 
@@ -339,9 +394,12 @@ fn test_read_only_eip7702_redelegate_restores_prior_delegation_on_discard() {
         .build_fill();
 
     let err = evm.transact_one(tx2).unwrap_err();
-    assert!(
-        err.to_string().contains("attempted state mutation"),
-        "expected a ReadOnly state-mutation error, got: {err}"
+    assert_eq!(
+        err,
+        EVMError::ReadOnlyStateMutation {
+            transaction_nonce: 1
+        },
+        "expected a ReadOnly state-mutation error naming T2's nonce, got: {err}"
     );
 
     // T1's committed delegation to X must survive T2's discarded

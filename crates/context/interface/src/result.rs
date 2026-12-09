@@ -728,6 +728,23 @@ pub enum EVMError<DBError, TransactionError = InvalidTransaction> {
     /// This includes fatal precompile errors (`PrecompileError::Fatal` and `PrecompileError::FatalAny`)
     /// errors as well as any custom errors returned by handler registers.
     CustomAny(AnyError),
+    /// A run in [`crate::cfg::ExecutionMode::ReadOnly`] attempted a lasting change to accounts or
+    /// storage, so its result is refused.
+    ///
+    /// Unlike [`EVMError::Transaction`], this is not a validation refusal: the run was executed in
+    /// full, and the attempt is found afterwards, in the journal it left
+    /// ([`crate::JournalTr::has_state_mutations`]). Its changes are discarded with the run. The
+    /// error is the fault of what was run, not of the node. In the Supra node, only an automation
+    /// task's predicate runs in `ReadOnly` mode.
+    ///
+    /// It is a variant of its own, rather than an [`EVMError::Custom`] text, so that a consumer
+    /// can tell it from every other custom error without matching on that text
+    /// (smr-moonshot#5453).
+    ReadOnlyStateMutation {
+        /// The nonce of the transaction that was run, which names it in logs. The Supra node
+        /// gives a predicate run the task's index as its nonce.
+        transaction_nonce: u64,
+    },
 }
 
 impl<DBError, TransactionValidationErrorT> From<ContextError<DBError>>
@@ -759,6 +776,23 @@ impl<DB, TX> FromStringError for EVMError<DB, TX> {
     }
 }
 
+/// Trait for building the error of a run in [`crate::cfg::ExecutionMode::ReadOnly`] that
+/// attempted a lasting state change, as [`EVMError::ReadOnlyStateMutation`].
+///
+/// The handler is generic over its error type, so it raises this error through this trait, as it
+/// raises a custom error through [`FromStringError`]. A handler error type implements it to give
+/// the attempt a typed form of its own.
+pub trait FromReadOnlyStateMutation {
+    /// Builds the error for the run of the transaction with nonce `transaction_nonce`.
+    fn from_read_only_state_mutation(transaction_nonce: u64) -> Self;
+}
+
+impl<DB, TX> FromReadOnlyStateMutation for EVMError<DB, TX> {
+    fn from_read_only_state_mutation(transaction_nonce: u64) -> Self {
+        Self::ReadOnlyStateMutation { transaction_nonce }
+    }
+}
+
 impl<DB, TXE: From<InvalidTransaction>> From<InvalidTransaction> for EVMError<DB, TXE> {
     fn from(value: InvalidTransaction) -> Self {
         Self::Transaction(TXE::from(value))
@@ -777,6 +811,9 @@ impl<DBError, TransactionValidationErrorT> EVMError<DBError, TransactionValidati
             Self::Database(e) => EVMError::Database(op(e)),
             Self::Custom(e) => EVMError::Custom(e),
             Self::CustomAny(e) => EVMError::CustomAny(e),
+            Self::ReadOnlyStateMutation { transaction_nonce } => {
+                EVMError::ReadOnlyStateMutation { transaction_nonce }
+            }
         }
     }
 }
@@ -794,6 +831,7 @@ where
             Self::Database(e) => Some(e),
             Self::Custom(_) => None,
             Self::CustomAny(e) => Some(e.0.as_ref()),
+            Self::ReadOnlyStateMutation { .. } => None,
         }
     }
 }
@@ -811,6 +849,13 @@ where
             Self::Database(e) => write!(f, "database error: {e}"),
             Self::Custom(e) => f.write_str(e),
             Self::CustomAny(e) => write!(f, "{e}"),
+            // Names the mode, the refusal and the run, for log lines; consumers that need to
+            // tell this error apart match the variant, not this text.
+            Self::ReadOnlyStateMutation { transaction_nonce } => write!(
+                f,
+                "Execution in ReadOnly mode attempted state mutation: \
+                 transaction_nonce={transaction_nonce}"
+            ),
         }
     }
 }
