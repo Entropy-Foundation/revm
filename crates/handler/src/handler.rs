@@ -7,7 +7,7 @@ use crate::{
     validation, EvmTr, FrameResult, ItemOrResult,
 };
 use context::{
-    result::{ExecutionResult, FromStringError},
+    result::{ExecutionResult, FromReadOnlyStateMutation, FromStringError},
     LocalContextTr,
 };
 use context_interface::{
@@ -35,6 +35,7 @@ pub trait EvmTrError<EVM: EvmTr>:
     + From<<<EVM::Context as ContextTr>::Db as Database>::Error>
     + From<ContextError<<<EVM::Context as ContextTr>::Db as Database>::Error>>
     + FromStringError
+    + FromReadOnlyStateMutation
 {
 }
 
@@ -44,7 +45,8 @@ impl<
             + From<InvalidHeader>
             + From<<<EVM::Context as ContextTr>::Db as Database>::Error>
             + From<ContextError<<<EVM::Context as ContextTr>::Db as Database>::Error>>
-            + FromStringError,
+            + FromStringError
+            + FromReadOnlyStateMutation,
     > EvmTrError<EVM> for T
 {
 }
@@ -741,7 +743,9 @@ pub trait Handler {
     /// For [`context::ExecutionMode::ReadOnly`] transactions the journal is always discarded
     /// via [`JournalTr::discard_tx`] rather than committed, preventing any side effects
     /// (including account warmth) from leaking into subsequent transaction execution.
-    /// If the journal contains state-mutating entries the method returns an error: a predicate may
+    /// If the journal contains state-mutating entries the method returns the error
+    /// [`FromReadOnlyStateMutation::from_read_only_state_mutation`] builds
+    /// (`EVMError::ReadOnlyStateMutation` for the mainnet error type): a predicate may
     /// leave no lasting change to accounts or storage. Transient storage writes, logs and warming
     /// are permitted, and are discarded with the run. See [`context::ExecutionMode::ReadOnly`].
     #[inline]
@@ -771,10 +775,10 @@ pub trait Handler {
             evm.ctx().local_mut().clear();
             evm.frame_stack().clear();
 
+            // A typed error, not a custom text, so that a consumer can tell the attempt from any
+            // other custom error (smr-moonshot#5453).
             if has_mutations {
-                return Err(Self::Error::from_string(format!(
-                    "Execution in ReadOnly mode attempted state mutation: transaction_nonce={txn_nonce}"
-                )));
+                return Err(Self::Error::from_read_only_state_mutation(txn_nonce));
             }
             return Ok(exec_result);
         }
