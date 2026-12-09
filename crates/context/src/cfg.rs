@@ -155,6 +155,30 @@ pub struct CfgEnv<SPEC = SpecId> {
     ///
     /// By default, it is set to `false`.
     pub amsterdam_eip7708_disabled: bool,
+    /// Disables [EIP-8246] (`SELFDESTRUCT` does not burn the balance).
+    ///
+    /// When unset, EIP-8246 applies at Cancun and every later spec: a `SELFDESTRUCT` whose
+    /// beneficiary is the executing account leaves its balance unchanged. With
+    /// [`Self::amsterdam_eip8246_delayed_clear_disabled`] unset, an account marked for
+    /// self-destruction that holds a balance at the end of its transaction keeps the balance,
+    /// with its nonce set to `0` and its code and storage cleared. With delayed clearing disabled,
+    /// revm does not clear the account: the clearing is left to the embedder, and an account still
+    /// marked self-destructed when the state is committed is deleted with its balance. Below
+    /// Cancun, where EIP-6780 is inactive, EIP-8246 does not apply and this flag has no effect.
+    ///
+    /// When set, a `SELFDESTRUCT` to the executing account in the transaction that created it
+    /// zeroes the balance, and an account marked for self-destruction is deleted with any balance
+    /// it holds, as before EIP-8246.
+    ///
+    /// The journal reads this flag when the configuration is synchronised to it, which
+    /// `Context::new`, `Context::with_cfg`, `Context::modify_cfg`, `Context::modify_cfg_chained`,
+    /// `Context::with_db`, `Context::with_ref_db` and `Context::with_new_journal` do. Writing the
+    /// field on a context's `cfg` directly afterwards does not change the journal.
+    ///
+    /// By default, it is set to `false`.
+    ///
+    /// [EIP-8246]: https://eips.ethereum.org/EIPS/eip-8246
+    pub amsterdam_eip8246_disabled: bool,
     /// Disables the EIP-8246 delayed clearing of self-destructed accounts.
     ///
     /// When enabled, revm tracks all self-destructed addresses and, at the end of the
@@ -163,6 +187,16 @@ pub struct CfgEnv<SPEC = SpecId> {
     /// reasons as it requires storing and iterating over all self-destructed accounts. When
     /// disabled, this clearing can be done outside of revm when applying accounts to database
     /// state.
+    ///
+    /// When disabled while EIP-8246 applies (see [`Self::amsterdam_eip8246_disabled`]), the
+    /// clearing is left to the embedder: an account that self-destructs keeps its balance and
+    /// stays marked self-destructed, and an account still marked self-destructed when the state
+    /// is committed is deleted with its balance.
+    ///
+    /// The journal reads this flag when the configuration is synchronised to it, which
+    /// `Context::new`, `Context::with_cfg`, `Context::modify_cfg`, `Context::modify_cfg_chained`,
+    /// `Context::with_db`, `Context::with_ref_db` and `Context::with_new_journal` do. Writing the
+    /// field on a context's `cfg` directly afterwards does not change the journal.
     ///
     /// By default, it is set to `false`.
     ///
@@ -287,6 +321,7 @@ impl<SPEC> CfgEnv<SPEC> {
             enable_amsterdam_eip8037: self.enable_amsterdam_eip8037,
             enable_amsterdam_eip2780: self.enable_amsterdam_eip2780,
             amsterdam_eip7708_disabled: self.amsterdam_eip7708_disabled,
+            amsterdam_eip8246_disabled: self.amsterdam_eip8246_disabled,
             amsterdam_eip8246_delayed_clear_disabled: self.amsterdam_eip8246_delayed_clear_disabled,
         }
     }
@@ -378,6 +413,7 @@ impl<SPEC: Into<SpecId> + Clone> CfgEnv<SPEC> {
             enable_amsterdam_eip8037: is_amsterdam,
             enable_amsterdam_eip2780: is_amsterdam,
             amsterdam_eip7708_disabled: false,
+            amsterdam_eip8246_disabled: false,
             amsterdam_eip8246_delayed_clear_disabled: false,
             execution_mode: ExecutionMode::User,
         }
@@ -580,6 +616,10 @@ impl<SPEC: Into<SpecId> + Clone> Cfg for CfgEnv<SPEC> {
 
     fn is_eip7708_disabled(&self) -> bool {
         self.amsterdam_eip7708_disabled
+    }
+
+    fn is_eip8246_disabled(&self) -> bool {
+        self.amsterdam_eip8246_disabled
     }
 
     fn is_eip8246_delayed_clear_disabled(&self) -> bool {

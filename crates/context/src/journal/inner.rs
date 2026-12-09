@@ -42,6 +42,21 @@ pub struct JournalCfg {
     pub spec: SpecId,
     /// Whether EIP-7708 (ETH transfers emit logs) is disabled.
     pub eip7708_disabled: bool,
+    /// Whether [EIP-8246] (`SELFDESTRUCT` does not burn the balance) is disabled.
+    ///
+    /// When unset, EIP-8246 applies at Cancun and every later spec; see
+    /// [`Self::is_eip8246_enabled`]. A `SELFDESTRUCT` to the executing account then leaves the
+    /// balance unchanged, and the account is cleared at the end of the transaction only while
+    /// [`Self::eip8246_delayed_clear_disabled`] is unset. With delayed clearing disabled, the
+    /// clearing is left to the embedder, and an account still marked self-destructed when the
+    /// state is committed is deleted with its balance.
+    ///
+    /// When set, a `SELFDESTRUCT` to the executing account in the transaction that created it
+    /// zeroes the balance, and an account marked for self-destruction is deleted with any balance
+    /// it holds.
+    ///
+    /// [EIP-8246]: https://eips.ethereum.org/EIPS/eip-8246
+    pub eip8246_disabled: bool,
     /// Whether the EIP-8246 delayed clearing of self-destructed accounts is disabled.
     ///
     /// When enabled, revm tracks all self-destructed addresses and, at the end of the
@@ -51,9 +66,33 @@ pub struct JournalCfg {
     /// accounts. When disabled, this clearing can be done outside of revm when applying
     /// accounts to database state.
     ///
+    /// When disabled while EIP-8246 applies (see [`Self::is_eip8246_enabled`]), the clearing is
+    /// left to the embedder: an account that self-destructs keeps its balance and stays marked
+    /// self-destructed, and an account still marked self-destructed when the state is committed
+    /// is deleted with its balance.
+    ///
     /// [EIP-8246]: https://eips.ethereum.org/EIPS/eip-8246
     pub eip8246_delayed_clear_disabled: bool,
 }
+
+impl JournalCfg {
+    /// Returns whether [EIP-8246] applies: [`Self::eip8246_disabled`] is unset and the spec is
+    /// Cancun or later.
+    ///
+    /// EIP-8246 clears the code and storage of a self-destructed account that keeps its balance
+    /// by clearing the account in memory. That clears all of its storage only when the account
+    /// has no storage in the database, which [EIP-6780] guarantees from Cancun: an account is
+    /// destroyed only in the transaction that created it. Below Cancun a `SELFDESTRUCT` destroys
+    /// accounts created in earlier transactions, so EIP-8246 does not apply there.
+    ///
+    /// [EIP-8246]: https://eips.ethereum.org/EIPS/eip-8246
+    /// [EIP-6780]: https://eips.ethereum.org/EIPS/eip-6780
+    #[inline]
+    pub const fn is_eip8246_enabled(&self) -> bool {
+        !self.eip8246_disabled && self.spec.is_enabled_in(CANCUN)
+    }
+}
+
 /// Inner journal state that contains journal and state changes.
 ///
 /// Spec Id is a essential information for the Journal.
@@ -82,49 +121,6 @@ pub struct JournalInner<ENTRY> {
     pub cfg: JournalCfg,
     /// Warm addresses containing both coinbase and current precompiles.
     pub warm_addresses: WarmAddresses,
-    /// Running total of native value removed from circulation by self-destructed
-    /// accounts. It has two parts:
-    ///
-    /// - the balance a `SELFDESTRUCT` zeroes when the destroyed account is its own
-    ///   beneficiary, which credits no account. This is added at the opcode and
-    ///   decremented again when the journal entry that recorded it is reverted, so a
-    ///   reverted frame or a discarded transaction contributes nothing;
-    /// - the balance each account marked self-destructed in a transaction holds when
-    ///   that transaction is committed. The account is deleted with that balance,
-    ///   either when a later transaction in the same journal loads it or when the
-    ///   state is finalized, so the balance is destroyed even though it was credited
-    ///   after the `SELFDESTRUCT`. This is added by [`Self::commit_tx`], after which
-    ///   nothing can revert it.
-    ///
-    /// Supra's EVM native balance mirrors value escrowed outside the EVM and cannot be
-    /// minted, so the host has to account for every destruction of it.
-    ///
-    /// Unlike the other fields this one is deliberately **not** cleared by
-    /// [`Self::commit_tx`] or [`Self::finalize`], so that it is still readable after
-    /// execution has finished. It is a running total since the last
-    /// [`Self::take_selfdestruct_burn`].
-    ///
-    /// # Drain between transactions only
-    ///
-    /// [`Self::take_selfdestruct_burn`] must be called between transactions, never
-    /// part-way through one. A later revert of an already-drained destruction has
-    /// nothing left to take back, and the drained total keeps a burn that did not
-    /// happen. That makes this discipline a requirement on the caller rather than
-    /// advice.
-    ///
-    /// A violation is caught by a `debug_assert!` at each revert site, so it is loud in
-    /// tests and debug builds. Release builds subtract with `saturating_sub` instead:
-    /// on a consensus-critical path a broken caller should cost accounting accuracy,
-    /// not a halt.
-    ///
-    /// # Scope is whatever the caller drains
-    ///
-    /// The journal has no notion of a block. Supra runs one journal per block and
-    /// drains once, after the block's last transaction, which makes the drain a block
-    /// total. An embedder that finalizes per transaction instead gets a
-    /// per-transaction total from the same field, and those still compose, because
-    /// each drain covers exactly the destructions since the previous one.
-    pub selfdestruct_burn: U256,
     /// Addresses that were self-destructed for the first time in this transaction.
     ///
     /// This is used by [EIP-8246] to clear (code, storage and nonce) self-destructed accounts
@@ -158,21 +154,8 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
             depth: 0,
             cfg: JournalCfg::default(),
             warm_addresses: WarmAddresses::new(),
-            selfdestruct_burn: U256::ZERO,
             selfdestructed_addresses: Vec::new(),
         }
-    }
-
-    /// Returns the accumulated self-destruct burn total and resets it to zero.
-    ///
-    /// Call this only between transactions. Draining part-way through one leaves the
-    /// total wrong if the destruction is later reverted; that is caught by a
-    /// `debug_assert!` in debug builds and tolerated in release. See
-    /// [`Self::selfdestruct_burn`] for that contract, and for what is counted and over
-    /// what scope.
-    #[inline]
-    pub fn take_selfdestruct_burn(&mut self) -> U256 {
-        mem::take(&mut self.selfdestruct_burn)
     }
 
     /// Returns the logs.
@@ -194,10 +177,6 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
     /// and clear the journal for the next transaction.
     ///
     /// `commit_tx` is used even for discarding transactions so transaction_id will be incremented.
-    ///
-    /// Adds the balance still held by every account marked self-destructed in this
-    /// transaction to [`Self::selfdestruct_burn`], because committing the transaction
-    /// is what makes the deletion of those accounts final.
     pub fn commit_tx(&mut self) {
         // Clears all field from JournalInner. Doing it this way to avoid
         // missing any field.
@@ -210,16 +189,11 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
             transaction_id,
             cfg,
             warm_addresses,
-            selfdestruct_burn,
             selfdestructed_addresses,
         } = self;
         // Cfg and state are not changed. They are always set again before execution.
         let _ = cfg;
-        // Preserved across the transaction boundary so the host can still read it after
-        // execution; see the field docs. Counted before `journal` is cleared below,
-        // since the journal is what names the accounts this transaction destroyed.
-        *selfdestruct_burn =
-            selfdestruct_burn.saturating_add(Self::balance_of_destroyed_accounts(state, journal));
+        let _ = state;
         transient_storage.clear();
         *depth = 0;
 
@@ -235,29 +209,6 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
         selfdestructed_addresses.clear();
     }
 
-    /// Returns the summed balance of the accounts that `journal` marks as
-    /// self-destructed and that are still marked so in `state`.
-    ///
-    /// `journal` holds the entries of one transaction that have not been reverted.
-    /// An account appears once per self-destruct entry, so addresses are
-    /// deduplicated before summing. The self-destructed flag is checked as well
-    /// as the entry, because the flag is what decides that the account is deleted.
-    fn balance_of_destroyed_accounts(state: &EvmState, journal: &[ENTRY]) -> U256 {
-        let mut destroyed: Vec<Address> = journal
-            .iter()
-            .filter_map(JournalEntryTr::selfdestructed_address)
-            .collect();
-        destroyed.sort_unstable();
-        destroyed.dedup();
-        destroyed
-            .iter()
-            .filter_map(|address| state.get(address))
-            .filter(|account| account.is_selfdestructed_locally())
-            .fold(U256::ZERO, |sum, account| {
-                sum.saturating_add(account.info.balance)
-            })
-    }
-
     /// Discard the current transaction, by reverting the journal entries and incrementing the transaction id.
     pub fn discard_tx(&mut self) {
         // if there is no journal entries, there has not been any changes.
@@ -270,24 +221,13 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
             transaction_id,
             cfg,
             warm_addresses,
-            selfdestruct_burn,
             selfdestructed_addresses,
         } = self;
         let is_spurious_dragon_enabled = cfg.spec.is_enabled_in(SPURIOUS_DRAGON);
         // iterate over all journals entries and revert our global state
-        let mut reverted_burn = U256::ZERO;
         journal.drain(..).rev().for_each(|entry| {
-            reverted_burn += entry.selfdestruct_burn();
             entry.revert(state, None, is_spurious_dragon_enabled);
         });
-        // A discarded transaction destroyed nothing, so take back everything it added.
-        debug_assert!(
-            *selfdestruct_burn >= reverted_burn,
-            "reverting a self-destruct burn the accumulator no longer holds: \
-             the accumulator was drained mid-transaction; drain only between transactions"
-        );
-        // Saturating for the same reason as in `checkpoint_revert`.
-        *selfdestruct_burn = selfdestruct_burn.saturating_sub(reverted_burn);
         transient_storage.clear();
         *depth = 0;
         logs.clear();
@@ -315,12 +255,8 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
             transaction_id,
             cfg,
             warm_addresses,
-            selfdestruct_burn,
             selfdestructed_addresses,
         } = self;
-        // Preserved across the transaction boundary so the host can still read it after
-        // execution; see the field docs.
-        let _ = selfdestruct_burn;
         // Clear coinbase address warming for next tx
         warm_addresses.clear_coinbase_and_access_list();
         selfdestructed_addresses.clear();
@@ -363,7 +299,7 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
 
     /// Apply [EIP-8246] to self-destructed accounts that still have a balance.
     ///
-    /// This should be called before `take_logs()` at the end of transaction execution.
+    /// [`Self::take_logs`] calls it at the end of transaction execution.
     /// It iterates over all accounts that were self-destructed in this transaction and,
     /// for any that still hold a non-zero balance, clears the rest of the account instead
     /// of letting the balance be burned: the nonce is reset to `0`, the code and storage are
@@ -377,15 +313,17 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
     /// Accounts with a zero balance keep their self-destruct flag and are removed from state as
     /// before (they are *empty* and deleted by [EIP-161]).
     ///
-    /// Self-destructed accounts can only reach this point if they were created in the same
-    /// transaction (EIP-6780 is always active alongside EIP-8246), so they never have storage
-    /// stored in the database and clearing the in-memory storage is sufficient.
+    /// It does nothing when [`JournalCfg::is_eip8246_enabled`] returns `false`, which it does
+    /// below Cancun, or when [`JournalCfg::eip8246_delayed_clear_disabled`] is set. From Cancun
+    /// ([EIP-6780]) an account is self-destructed only in the transaction that created it, so it
+    /// has no storage in the database and clearing the in-memory storage clears all of it.
     ///
     /// [EIP-8246]: https://eips.ethereum.org/EIPS/eip-8246
     /// [EIP-161]: https://eips.ethereum.org/EIPS/eip-161
+    /// [EIP-6780]: https://eips.ethereum.org/EIPS/eip-6780
     #[inline]
     pub fn eip8246_clear_selfdestructed_accounts(&mut self) {
-        if !self.cfg.spec.is_enabled_in(AMSTERDAM) || self.cfg.eip8246_delayed_clear_disabled {
+        if !self.cfg.is_eip8246_enabled() || self.cfg.eip8246_delayed_clear_disabled {
             return;
         }
 
@@ -440,6 +378,12 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
     ) {
         self.cfg.eip7708_disabled = disabled;
         self.cfg.eip8246_delayed_clear_disabled = eip8246_delayed_clear_disabled;
+    }
+
+    /// Sets whether EIP-8246 is disabled. See [`JournalCfg::eip8246_disabled`].
+    #[inline]
+    pub const fn set_eip8246_disabled(&mut self, disabled: bool) {
+        self.cfg.eip8246_disabled = disabled;
     }
 
     /// Mark account as touched as only touched accounts will be added to state.
@@ -742,37 +686,29 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
 
         // iterate over last N journals sets and revert our global state
         if checkpoint.journal_i < self.journal.len() {
-            let mut reverted_burn = U256::ZERO;
             self.journal
                 .drain(checkpoint.journal_i..)
                 .rev()
                 .for_each(|entry| {
-                    reverted_burn += entry.selfdestruct_burn();
                     entry.revert(state, Some(transient_storage), is_spurious_dragon_enabled);
                 });
-            // The destruction did not happen, so it must not be reported.
-            debug_assert!(
-                self.selfdestruct_burn >= reverted_burn,
-                "reverting a self-destruct burn the accumulator no longer holds: \
-                 the accumulator was drained mid-transaction; drain only between transactions"
-            );
-            // Saturating in release so that a caller that breaks the drain contract
-            // costs accounting accuracy rather than halting the node.
-            self.selfdestruct_burn = self.selfdestruct_burn.saturating_sub(reverted_burn);
         }
     }
 
     /// Performs selfdestruct action.
     /// Transfers balance from address to target. Check if target exist/is_cold
     ///
-    /// Note: Balance will be lost if address and target are the same BUT when
-    /// current spec enables Cancun, this happens only when the account associated to address
-    /// is created in the same tx
+    /// When address and target are the same, the balance is kept if
+    /// [`JournalCfg::is_eip8246_enabled`] holds ([EIP-8246]). Otherwise it is zeroed, which from
+    /// Cancun happens only when the account was created in the same transaction.
     ///
     /// # References:
     ///  * <https://github.com/ethereum/go-ethereum/blob/141cd425310b503c5678e674a8c3872cf46b7086/core/vm/instructions.go#L832-L833>
     ///  * <https://github.com/ethereum/go-ethereum/blob/141cd425310b503c5678e674a8c3872cf46b7086/core/state/statedb.go#L449>
     ///  * <https://eips.ethereum.org/EIPS/eip-6780>
+    ///  * <https://eips.ethereum.org/EIPS/eip-8246>
+    ///
+    /// [EIP-8246]: https://eips.ethereum.org/EIPS/eip-8246
     #[inline]
     pub fn selfdestruct<DB: Database>(
         &mut self,
@@ -809,13 +745,10 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
 
         let is_cancun_enabled = spec.is_enabled_in(CANCUN);
 
-        // Value destroyed outright by this call, credited to no account.
-        let mut burned = U256::ZERO;
-
         // EIP-6780 (Cancun hard-fork): selfdestruct only if contract is created in the same tx
         let journal_entry = if acc.is_created_locally() || !is_cancun_enabled {
             // EIP-8246: Track first self-destruction so the account can be cleared (code, storage
-            // and nonce) while preserving its balance at finalization.
+            // and nonce) while preserving its balance at the end of the transaction.
             // Only track when account is actually destroyed and delayed clearing is not disabled.
             if destroyed_status == SelfdestructionRevertStatus::GloballySelfdestroyed
                 && !self.cfg.eip8246_delayed_clear_disabled
@@ -833,16 +766,14 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
                 // EIP-7708: transfer log for balance moved to a different address.
                 self.eip7708_transfer_log(address, target, balance);
                 balance
-            } else if spec.is_enabled_in(AMSTERDAM) {
-                // EIP-8246: self-destruct to self no longer burns the balance. The balance is
-                // kept and the account is cleared at finalization
+            } else if self.cfg.is_eip8246_enabled() {
+                // EIP-8246: self-destruct to self does not burn the balance. The balance is
+                // kept and the account is cleared at the end of the transaction
                 // (see `eip8246_clear_selfdestructed_accounts`).
                 U256::ZERO
             } else {
-                // Pre-EIP-8246: self-destruct to self burns the balance. The transfer above
-                // runs only for a distinct beneficiary, so this zeroing destroys it.
+                // Without EIP-8246, self-destruct to self burns the balance.
                 acc.info.balance = U256::ZERO;
-                burned = balance;
                 balance
             };
 
@@ -869,8 +800,6 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
         if let Some(entry) = journal_entry {
             self.journal.push(entry);
         };
-
-        self.selfdestruct_burn += burned;
 
         Ok(StateLoad {
             data: SelfDestructResult {
@@ -2114,7 +2043,7 @@ mod vacant_load_transaction_id_tests {
 }
 
 #[cfg(test)]
-mod eip6780_selfdestruct_burn_tests {
+mod eip8246_selfdestruct_tests {
     use super::*;
     use crate::JournalEntry;
     use database::{CacheDB, EmptyDB};
@@ -2126,6 +2055,8 @@ mod eip6780_selfdestruct_burn_tests {
     const CALLER: Address = Address::with_last_byte(1);
     const CONTRACT: Address = Address::with_last_byte(2);
     const BENEFICIARY: Address = Address::with_last_byte(3);
+    const SECOND: Address = Address::with_last_byte(4);
+    const CALLER_FUNDS: u64 = 1_000;
     const ENDOWMENT: u64 = 500;
 
     /// A journal with a funded caller, ready to create and destroy contracts.
@@ -2134,70 +2065,109 @@ mod eip6780_selfdestruct_burn_tests {
         let mut journal = TestJournal::new();
         journal.set_spec_id(spec);
         journal.load_account(&mut db, CALLER).unwrap();
-        journal.state.get_mut(&CALLER).unwrap().info.balance = U256::from(1_000);
+        journal.state.get_mut(&CALLER).unwrap().info.balance = U256::from(CALLER_FUNDS);
         (journal, db)
     }
 
-    /// Creates a contract at `CONTRACT` in the current transaction, endowed from
-    /// `CALLER`, and commits the creation checkpoint.
-    fn create_endowed_contract(journal: &mut TestJournal, db: &mut TestDb, spec: SpecId) {
-        journal.load_account(db, CONTRACT).unwrap();
+    /// Creates a contract at `address` in the current transaction, endowed from `CALLER`, and
+    /// commits the creation checkpoint.
+    fn create_endowed(
+        journal: &mut TestJournal,
+        db: &mut TestDb,
+        address: Address,
+        endowment: u64,
+        spec: SpecId,
+    ) {
+        journal.load_account(db, address).unwrap();
         journal
-            .create_account_checkpoint(CALLER, CONTRACT, U256::from(ENDOWMENT), spec)
+            .create_account_checkpoint(CALLER, address, U256::from(endowment), spec)
             .unwrap();
         journal.checkpoint_commit();
-        journal.touch(CONTRACT);
+        journal.touch(address);
     }
 
-    /// A contract created in this transaction that names itself as beneficiary has
-    /// its balance zeroed with no credit anywhere: the value is destroyed and must
-    /// be reported.
+    fn create_endowed_contract(journal: &mut TestJournal, db: &mut TestDb, spec: SpecId) {
+        create_endowed(journal, db, CONTRACT, ENDOWMENT, spec);
+    }
+
+    /// Ends the transaction as the handler does: the logs are taken, which applies EIP-8246,
+    /// before the transaction is committed.
+    fn end_tx(journal: &mut TestJournal) {
+        let _ = journal.take_logs();
+        journal.commit_tx();
+    }
+
+    /// The summed balance of the accounts the state keeps. An account still marked
+    /// self-destructed is deleted with its balance when the state is committed, so it is
+    /// excluded.
+    fn kept_total(journal: &TestJournal) -> U256 {
+        journal
+            .state
+            .values()
+            .filter(|account| !account.is_selfdestructed())
+            .fold(U256::ZERO, |sum, account| sum + account.info.balance)
+    }
+
+    /// Asserts that `address` is a balance-only account holding `balance`: nonce 0, no code, no
+    /// non-zero storage, and not marked self-destructed.
+    fn assert_balance_only(journal: &TestJournal, address: Address, balance: u64) {
+        let account = journal.state.get(&address).unwrap();
+        assert!(!account.is_selfdestructed());
+        assert!(!account.is_selfdestructed_locally());
+        assert_eq!(account.info.balance, U256::from(balance));
+        assert_eq!(account.info.nonce, 0);
+        assert_eq!(account.info.code_hash, KECCAK_EMPTY);
+        assert!(account
+            .storage
+            .values()
+            .all(|slot| slot.present_value.is_zero()));
+    }
+
+    /// A contract created in this transaction that names itself as beneficiary keeps its
+    /// balance, and ends the transaction as a balance-only account.
     #[test]
-    fn same_tx_self_targeting_selfdestruct_reports_the_balance() {
+    fn same_tx_self_targeting_selfdestruct_keeps_the_balance() {
         let (mut journal, mut db) = setup(SpecId::CANCUN);
         create_endowed_contract(&mut journal, &mut db, SpecId::CANCUN);
 
         journal
             .selfdestruct(&mut db, CONTRACT, CONTRACT, false)
             .unwrap();
-
-        assert_eq!(
-            journal.selfdestruct_burn,
-            U256::from(ENDOWMENT),
-            "a same-tx self-targeting selfdestruct destroys the whole balance"
-        );
         assert_eq!(
             journal.state.get(&CONTRACT).unwrap().info.balance,
-            U256::ZERO
+            U256::from(ENDOWMENT)
         );
+
+        end_tx(&mut journal);
+
+        assert_balance_only(&journal, CONTRACT, ENDOWMENT);
+        assert_eq!(kept_total(&journal), U256::from(CALLER_FUNDS));
     }
 
-    /// Naming a different beneficiary moves the value instead of destroying it, so
-    /// nothing may be reported as burned.
+    /// Naming a different beneficiary moves the value, and the destroyed account, left with
+    /// no balance, is deleted.
     #[test]
-    fn same_tx_selfdestruct_to_another_address_reports_nothing() {
+    fn same_tx_selfdestruct_to_another_address_moves_the_balance() {
         let (mut journal, mut db) = setup(SpecId::CANCUN);
         create_endowed_contract(&mut journal, &mut db, SpecId::CANCUN);
 
         journal
             .selfdestruct(&mut db, CONTRACT, BENEFICIARY, false)
             .unwrap();
+        end_tx(&mut journal);
 
-        assert_eq!(
-            journal.selfdestruct_burn,
-            U256::ZERO,
-            "value credited to another account is moved, not destroyed"
-        );
+        assert!(journal.state.get(&CONTRACT).unwrap().is_selfdestructed());
         assert_eq!(
             journal.state.get(&BENEFICIARY).unwrap().info.balance,
             U256::from(ENDOWMENT)
         );
+        assert_eq!(kept_total(&journal), U256::from(CALLER_FUNDS));
     }
 
-    /// The reported total must follow the same revert rules as the state itself: a
-    /// frame that is reverted destroyed nothing.
+    /// A reverted frame's self-destruct is undone, including the record that EIP-8246 clears
+    /// the account at the end of the transaction.
     #[test]
-    fn reverted_frame_reports_nothing() {
+    fn reverted_frame_undoes_the_selfdestruct() {
         let (mut journal, mut db) = setup(SpecId::CANCUN);
         create_endowed_contract(&mut journal, &mut db, SpecId::CANCUN);
 
@@ -2205,82 +2175,67 @@ mod eip6780_selfdestruct_burn_tests {
         journal
             .selfdestruct(&mut db, CONTRACT, CONTRACT, false)
             .unwrap();
-        assert_eq!(journal.selfdestruct_burn, U256::from(ENDOWMENT));
+        assert_eq!(journal.selfdestructed_addresses, vec![CONTRACT]);
 
         journal.checkpoint_revert(checkpoint);
 
-        assert_eq!(
-            journal.selfdestruct_burn,
-            U256::ZERO,
-            "a reverted selfdestruct destroyed nothing and must not be reported"
-        );
-        assert_eq!(
-            journal.state.get(&CONTRACT).unwrap().info.balance,
-            U256::from(ENDOWMENT),
-            "the reverted balance is restored, so it is still in circulation"
-        );
+        assert!(journal.selfdestructed_addresses.is_empty());
+        let account = journal.state.get(&CONTRACT).unwrap();
+        assert!(!account.is_selfdestructed());
+        assert_eq!(account.info.balance, U256::from(ENDOWMENT));
+        assert_eq!(kept_total(&journal), U256::from(CALLER_FUNDS));
     }
 
-    /// An outer frame reverting a *nested* frame's burn must also unreport it, and
-    /// must leave an earlier committed burn alone.
+    /// An outer frame reverting a nested frame's self-destruct undoes only that one.
     #[test]
-    fn nested_revert_keeps_only_the_committed_burn() {
+    fn nested_revert_keeps_only_the_committed_selfdestruct() {
         let (mut journal, mut db) = setup(SpecId::CANCUN);
         create_endowed_contract(&mut journal, &mut db, SpecId::CANCUN);
-
-        // Committed burn: the whole endowment.
         journal
             .selfdestruct(&mut db, CONTRACT, CONTRACT, false)
             .unwrap();
 
         // A second contract is created and destroyed inside a frame that reverts.
         let outer = journal.checkpoint();
-        let second = Address::with_last_byte(4);
-        journal.load_account(&mut db, second).unwrap();
-        journal
-            .create_account_checkpoint(CALLER, second, U256::from(7), SpecId::CANCUN)
-            .unwrap();
-        journal.checkpoint_commit();
+        create_endowed(&mut journal, &mut db, SECOND, 7, SpecId::CANCUN);
         journal.checkpoint();
         journal
-            .selfdestruct(&mut db, second, second, false)
+            .selfdestruct(&mut db, SECOND, SECOND, false)
             .unwrap();
         journal.checkpoint_commit();
-        assert_eq!(journal.selfdestruct_burn, U256::from(ENDOWMENT + 7));
+        assert_eq!(journal.selfdestructed_addresses, vec![CONTRACT, SECOND]);
 
         journal.checkpoint_revert(outer);
+        assert_eq!(journal.selfdestructed_addresses, vec![CONTRACT]);
 
-        assert_eq!(
-            journal.selfdestruct_burn,
-            U256::from(ENDOWMENT),
-            "only the burn that survived the revert is reported"
-        );
+        end_tx(&mut journal);
+        assert_balance_only(&journal, CONTRACT, ENDOWMENT);
+        assert_eq!(kept_total(&journal), U256::from(CALLER_FUNDS));
     }
 
-    /// A discarded transaction reverts every entry, so it reports nothing.
+    /// A discarded transaction reverts every entry, including the creation and its endowment.
     #[test]
-    fn discarded_transaction_reports_nothing() {
+    fn discarded_transaction_restores_the_balances() {
         let (mut journal, mut db) = setup(SpecId::CANCUN);
         create_endowed_contract(&mut journal, &mut db, SpecId::CANCUN);
         journal
             .selfdestruct(&mut db, CONTRACT, CONTRACT, false)
             .unwrap();
-        assert_eq!(journal.selfdestruct_burn, U256::from(ENDOWMENT));
 
         journal.discard_tx();
 
+        assert!(journal.selfdestructed_addresses.is_empty());
         assert_eq!(
-            journal.selfdestruct_burn,
-            U256::ZERO,
-            "a discarded transaction destroyed nothing"
+            journal.state.get(&CALLER).unwrap().info.balance,
+            U256::from(CALLER_FUNDS)
         );
+        assert_eq!(kept_total(&journal), U256::from(CALLER_FUNDS));
     }
 
-    /// Before Cancun every selfdestruct takes the destroying branch, so a
-    /// self-targeting one burns even when the account was not created in this
-    /// transaction.
+    /// Below Cancun EIP-8246 does not apply, so a self-targeting self-destruct zeroes the
+    /// balance even when the account was not created in this transaction.
     #[test]
-    fn pre_cancun_self_targeting_selfdestruct_reports_the_balance() {
+    fn pre_cancun_self_targeting_selfdestruct_zeroes_the_balance() {
         let (mut journal, mut db) = setup(SpecId::SHANGHAI);
         journal.load_account(&mut db, CONTRACT).unwrap();
         journal.state.get_mut(&CONTRACT).unwrap().info.balance = U256::from(ENDOWMENT);
@@ -2288,18 +2243,17 @@ mod eip6780_selfdestruct_burn_tests {
         journal
             .selfdestruct(&mut db, CONTRACT, CONTRACT, false)
             .unwrap();
+        end_tx(&mut journal);
 
-        assert_eq!(
-            journal.selfdestruct_burn,
-            U256::from(ENDOWMENT),
-            "pre-Cancun a self-targeting selfdestruct destroys the balance"
-        );
+        let account = journal.state.get(&CONTRACT).unwrap();
+        assert!(account.is_selfdestructed());
+        assert_eq!(account.info.balance, U256::ZERO);
+        assert_eq!(kept_total(&journal), U256::from(CALLER_FUNDS));
     }
 
-    /// Before Cancun a selfdestruct to a different beneficiary still only moves the
-    /// value, so it is not a burn.
+    /// Before Cancun a self-destruct to a different beneficiary moves the value.
     #[test]
-    fn pre_cancun_selfdestruct_to_another_address_reports_nothing() {
+    fn pre_cancun_selfdestruct_to_another_address_moves_the_balance() {
         let (mut journal, mut db) = setup(SpecId::SHANGHAI);
         journal.load_account(&mut db, CONTRACT).unwrap();
         journal.state.get_mut(&CONTRACT).unwrap().info.balance = U256::from(ENDOWMENT);
@@ -2307,89 +2261,58 @@ mod eip6780_selfdestruct_burn_tests {
         journal
             .selfdestruct(&mut db, CONTRACT, BENEFICIARY, false)
             .unwrap();
+        end_tx(&mut journal);
 
-        assert_eq!(journal.selfdestruct_burn, U256::ZERO);
         assert_eq!(
             journal.state.get(&BENEFICIARY).unwrap().info.balance,
             U256::from(ENDOWMENT)
         );
+        assert_eq!(kept_total(&journal), U256::from(CALLER_FUNDS + ENDOWMENT));
     }
 
-    /// After Cancun, a contract that was not created in this transaction and names
-    /// itself as beneficiary is a no-op: no entry, no state change, no burn.
+    /// From Cancun, a contract that was not created in this transaction and names itself as
+    /// beneficiary is left unchanged.
     #[test]
-    fn cross_tx_self_targeting_selfdestruct_reports_nothing() {
+    fn cross_tx_self_targeting_selfdestruct_is_a_no_op() {
         let (mut journal, mut db) = setup(SpecId::CANCUN);
         create_endowed_contract(&mut journal, &mut db, SpecId::CANCUN);
-        journal.commit_tx();
+        end_tx(&mut journal);
         // A cold reload in the next transaction clears the local "created" flag.
         journal.load_account(&mut db, CONTRACT).unwrap();
 
         journal
             .selfdestruct(&mut db, CONTRACT, CONTRACT, false)
             .unwrap();
+        end_tx(&mut journal);
 
-        assert_eq!(
-            journal.selfdestruct_burn,
-            U256::ZERO,
-            "an EIP-6780 no-op selfdestruct destroys nothing"
-        );
-        assert_eq!(
-            journal.state.get(&CONTRACT).unwrap().info.balance,
-            U256::from(ENDOWMENT),
-            "the balance is untouched"
-        );
+        let account = journal.state.get(&CONTRACT).unwrap();
+        assert!(!account.is_selfdestructed());
+        assert_eq!(account.info.balance, U256::from(ENDOWMENT));
+        assert_eq!(kept_total(&journal), U256::from(CALLER_FUNDS));
     }
 
-    /// Draining part-way through a transaction breaks the accumulator's contract,
-    /// because a later revert then has nothing left to take back. Debug builds catch
-    /// that at the revert site; release builds saturate instead, so that a broken
-    /// caller costs accounting accuracy rather than halting the node.
+    /// Value paid to an account after it self-destructs to another beneficiary is kept by the
+    /// account.
     #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "drained mid-transaction")]
-    fn draining_mid_transaction_is_caught_in_debug_builds() {
-        let (mut journal, mut db) = setup(SpecId::CANCUN);
-        create_endowed_contract(&mut journal, &mut db, SpecId::CANCUN);
-
-        let checkpoint = journal.checkpoint();
-        journal
-            .selfdestruct(&mut db, CONTRACT, CONTRACT, false)
-            .unwrap();
-        // The contract violation: the burn is taken while its journal entry is still
-        // revertible.
-        assert_eq!(journal.take_selfdestruct_burn(), U256::from(ENDOWMENT));
-
-        journal.checkpoint_revert(checkpoint);
-    }
-
-    /// Value paid to an account after it self-destructs to another beneficiary is
-    /// deleted with the account, so committing the transaction counts it.
-    #[test]
-    fn value_credited_after_selfdestruct_is_counted_at_commit() {
+    fn value_credited_after_selfdestruct_is_kept() {
         let (mut journal, mut db) = setup(SpecId::CANCUN);
         create_endowed_contract(&mut journal, &mut db, SpecId::CANCUN);
         journal
             .selfdestruct(&mut db, CONTRACT, BENEFICIARY, false)
             .unwrap();
-        assert_eq!(journal.selfdestruct_burn, U256::ZERO);
-
         journal
             .transfer(&mut db, CALLER, CONTRACT, U256::from(55))
             .unwrap();
-        journal.commit_tx();
 
-        assert_eq!(
-            journal.selfdestruct_burn,
-            U256::from(55),
-            "the balance a self-destructed account holds at commit is destroyed with it"
-        );
+        end_tx(&mut journal);
+
+        assert_balance_only(&journal, CONTRACT, 55);
+        assert_eq!(kept_total(&journal), U256::from(CALLER_FUNDS));
     }
 
-    /// A self-targeting self-destruct is counted at the opcode, and a later credit
-    /// to the same account is counted at commit; neither is counted twice.
+    /// A self-targeting self-destruct followed by a credit to the same account keeps both.
     #[test]
-    fn self_targeting_selfdestruct_then_credit_counts_both() {
+    fn self_targeting_selfdestruct_then_credit_keeps_both() {
         let (mut journal, mut db) = setup(SpecId::CANCUN);
         create_endowed_contract(&mut journal, &mut db, SpecId::CANCUN);
         journal
@@ -2399,42 +2322,39 @@ mod eip6780_selfdestruct_burn_tests {
             .transfer(&mut db, CALLER, CONTRACT, U256::from(55))
             .unwrap();
 
-        journal.commit_tx();
+        end_tx(&mut journal);
 
-        assert_eq!(journal.selfdestruct_burn, U256::from(ENDOWMENT + 55));
+        assert_balance_only(&journal, CONTRACT, ENDOWMENT + 55);
+        assert_eq!(kept_total(&journal), U256::from(CALLER_FUNDS));
     }
 
-    /// Two accounts created in the same transaction that each name the other as
-    /// beneficiary are both deleted; whichever holds the value at commit has it
-    /// counted.
+    /// Two accounts created in the same transaction that each name the other as beneficiary:
+    /// the one holding the value at the end of the transaction keeps it, and the other is
+    /// deleted.
     #[test]
-    fn selfdestruct_to_a_destroyed_beneficiary_is_counted_at_commit() {
+    fn selfdestruct_to_a_destroyed_beneficiary_is_kept_by_the_beneficiary() {
         let (mut journal, mut db) = setup(SpecId::CANCUN);
         create_endowed_contract(&mut journal, &mut db, SpecId::CANCUN);
-        let second = Address::with_last_byte(4);
-        journal.load_account(&mut db, second).unwrap();
-        journal
-            .create_account_checkpoint(CALLER, second, U256::from(7), SpecId::CANCUN)
-            .unwrap();
-        journal.checkpoint_commit();
+        create_endowed(&mut journal, &mut db, SECOND, 7, SpecId::CANCUN);
 
         journal
-            .selfdestruct(&mut db, CONTRACT, second, false)
+            .selfdestruct(&mut db, CONTRACT, SECOND, false)
             .unwrap();
         journal
-            .selfdestruct(&mut db, second, CONTRACT, false)
+            .selfdestruct(&mut db, SECOND, CONTRACT, false)
             .unwrap();
-        assert_eq!(journal.selfdestruct_burn, U256::ZERO);
 
-        journal.commit_tx();
+        end_tx(&mut journal);
 
-        assert_eq!(journal.selfdestruct_burn, U256::from(ENDOWMENT + 7));
+        assert_balance_only(&journal, CONTRACT, ENDOWMENT + 7);
+        assert!(journal.state.get(&SECOND).unwrap().is_selfdestructed());
+        assert_eq!(kept_total(&journal), U256::from(CALLER_FUNDS));
     }
 
-    /// An account that self-destructs more than once in a transaction is counted
-    /// once at commit.
+    /// An account that self-destructs more than once in a transaction keeps what it holds at
+    /// the end of the transaction.
     #[test]
-    fn repeated_selfdestruct_is_counted_once_at_commit() {
+    fn repeated_selfdestruct_keeps_the_final_balance() {
         let (mut journal, mut db) = setup(SpecId::CANCUN);
         create_endowed_contract(&mut journal, &mut db, SpecId::CANCUN);
         journal
@@ -2450,22 +2370,19 @@ mod eip6780_selfdestruct_burn_tests {
             .transfer(&mut db, CALLER, CONTRACT, U256::from(9))
             .unwrap();
 
-        journal.commit_tx();
+        end_tx(&mut journal);
 
-        assert_eq!(
-            journal.selfdestruct_burn,
-            U256::from(9),
-            "the second self-destruct moved the 55 to the beneficiary; only the 9 is deleted"
-        );
+        assert_balance_only(&journal, CONTRACT, 9);
         assert_eq!(
             journal.state.get(&BENEFICIARY).unwrap().info.balance,
             U256::from(ENDOWMENT + 55)
         );
+        assert_eq!(kept_total(&journal), U256::from(CALLER_FUNDS));
     }
 
-    /// A credit that is reverted is not held at commit, so it is not counted.
+    /// A reverted credit leaves the destroyed account with no balance, so it is deleted.
     #[test]
-    fn reverted_credit_to_a_destroyed_account_is_not_counted() {
+    fn destroyed_account_with_reverted_credit_is_deleted() {
         let (mut journal, mut db) = setup(SpecId::CANCUN);
         create_endowed_contract(&mut journal, &mut db, SpecId::CANCUN);
         journal
@@ -2477,15 +2394,16 @@ mod eip6780_selfdestruct_burn_tests {
             .transfer(&mut db, CALLER, CONTRACT, U256::from(55))
             .unwrap();
         journal.checkpoint_revert(checkpoint);
-        journal.commit_tx();
+        end_tx(&mut journal);
 
-        assert_eq!(journal.selfdestruct_burn, U256::ZERO);
+        assert!(journal.state.get(&CONTRACT).unwrap().is_selfdestructed());
+        assert_eq!(kept_total(&journal), U256::from(CALLER_FUNDS));
     }
 
-    /// A discarded transaction deletes nothing, including an account that was
-    /// credited after self-destructing.
+    /// A discarded transaction is reverted entirely, including a credit made after the
+    /// self-destruct.
     #[test]
-    fn discarded_transaction_with_credit_after_selfdestruct_reports_nothing() {
+    fn discarded_transaction_with_credit_after_selfdestruct_restores_the_balances() {
         let (mut journal, mut db) = setup(SpecId::CANCUN);
         create_endowed_contract(&mut journal, &mut db, SpecId::CANCUN);
         journal
@@ -2497,14 +2415,17 @@ mod eip6780_selfdestruct_burn_tests {
 
         journal.discard_tx();
 
-        assert_eq!(journal.selfdestruct_burn, U256::ZERO);
+        assert_eq!(
+            journal.state.get(&CALLER).unwrap().info.balance,
+            U256::from(CALLER_FUNDS)
+        );
+        assert_eq!(kept_total(&journal), U256::from(CALLER_FUNDS));
     }
 
-    /// The balance is counted by the commit of the transaction that destroyed the
-    /// account. A later transaction that does not destroy it again adds nothing,
-    /// whether or not it loads the account.
+    /// The balance a destroyed account keeps stays with it in later transactions of the same
+    /// journal, whether or not they load it.
     #[test]
-    fn destroyed_balance_is_counted_by_one_commit_only() {
+    fn kept_balance_survives_later_transactions() {
         let (mut journal, mut db) = setup(SpecId::CANCUN);
         create_endowed_contract(&mut journal, &mut db, SpecId::CANCUN);
         journal
@@ -2513,40 +2434,47 @@ mod eip6780_selfdestruct_burn_tests {
         journal
             .transfer(&mut db, CALLER, CONTRACT, U256::from(55))
             .unwrap();
-        journal.commit_tx();
-        assert_eq!(journal.selfdestruct_burn, U256::from(55));
+        end_tx(&mut journal);
+        assert_balance_only(&journal, CONTRACT, 55);
 
-        // A transaction that does not load the destroyed account.
+        // A transaction that does not load the account.
         journal.load_account(&mut db, CALLER).unwrap();
-        journal.commit_tx();
-        assert_eq!(journal.selfdestruct_burn, U256::from(55));
+        end_tx(&mut journal);
+        assert_balance_only(&journal, CONTRACT, 55);
 
-        // A transaction that loads it, which deletes it.
+        // A transaction that loads it.
         journal.load_account(&mut db, CONTRACT).unwrap();
-        assert_eq!(
-            journal.state.get(&CONTRACT).unwrap().info.balance,
-            U256::ZERO
-        );
-        journal.commit_tx();
-        assert_eq!(journal.selfdestruct_burn, U256::from(55));
+        end_tx(&mut journal);
+        assert_balance_only(&journal, CONTRACT, 55);
+        assert_eq!(kept_total(&journal), U256::from(CALLER_FUNDS));
     }
 
-    /// The total survives the transaction boundary and `finalize`, so the host can
-    /// read it after execution, and draining it resets it.
+    /// With EIP-8246 disabled, a self-targeting self-destruct zeroes the balance, and a value
+    /// credited afterwards is deleted with the account.
     #[test]
-    fn total_survives_finalize_and_is_drained_by_take() {
+    fn eip8246_disabled_selfdestruct_to_self_zeroes_the_balance() {
         let (mut journal, mut db) = setup(SpecId::CANCUN);
+        journal.set_eip8246_disabled(true);
         create_endowed_contract(&mut journal, &mut db, SpecId::CANCUN);
         journal
             .selfdestruct(&mut db, CONTRACT, CONTRACT, false)
             .unwrap();
+        assert_eq!(
+            journal.state.get(&CONTRACT).unwrap().info.balance,
+            U256::ZERO
+        );
+        journal
+            .transfer(&mut db, CALLER, CONTRACT, U256::from(55))
+            .unwrap();
 
-        journal.commit_tx();
-        assert_eq!(journal.selfdestruct_burn, U256::from(ENDOWMENT));
-        let _ = journal.finalize();
-        assert_eq!(journal.selfdestruct_burn, U256::from(ENDOWMENT));
+        end_tx(&mut journal);
 
-        assert_eq!(journal.take_selfdestruct_burn(), U256::from(ENDOWMENT));
-        assert_eq!(journal.selfdestruct_burn, U256::ZERO);
+        let account = journal.state.get(&CONTRACT).unwrap();
+        assert!(account.is_selfdestructed());
+        assert_eq!(account.info.balance, U256::from(55));
+        assert_eq!(
+            kept_total(&journal),
+            U256::from(CALLER_FUNDS - ENDOWMENT - 55)
+        );
     }
 }

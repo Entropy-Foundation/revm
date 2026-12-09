@@ -148,8 +148,25 @@ pub trait JournalTr {
     ///   any that still have a remaining balance while preserving the balance. This can be
     ///   disabled for performance reasons as it requires storing and iterating over all
     ///   self-destructed accounts. When disabled, this clearing can be done outside of revm
-    ///   when applying accounts to database state.
+    ///   when applying accounts to database state. When disabled while EIP-8246 applies, the
+    ///   clearing is left to the embedder, and an account still marked self-destructed when the
+    ///   state is committed is deleted with its balance.
     fn set_eip7708_config(&mut self, disabled: bool, eip8246_delayed_clear_disabled: bool);
+
+    /// Sets whether EIP-8246 (`SELFDESTRUCT` does not burn the balance) is disabled.
+    ///
+    /// When `disabled` is `false`, EIP-8246 applies at Cancun and every later spec: a
+    /// `SELFDESTRUCT` to the executing account leaves the balance unchanged, and, while delayed
+    /// clearing is enabled (see [`JournalTr::set_eip7708_config`]), an account marked for
+    /// self-destruction that holds a balance at the end of its transaction keeps the balance with
+    /// its nonce set to `0` and its code and storage cleared. With delayed clearing disabled, the
+    /// clearing is left to the embedder, and an account still marked self-destructed when the
+    /// state is committed is deleted with its balance.
+    ///
+    /// When `disabled` is `true`, a `SELFDESTRUCT` to the executing account in the transaction
+    /// that created it zeroes the balance, and an account marked for self-destruction is deleted
+    /// with any balance it holds.
+    fn set_eip8246_disabled(&mut self, disabled: bool);
 
     /// Touches the account.
     fn touch_account(&mut self, address: Address);

@@ -727,6 +727,9 @@ fn execute_blockchain_test(
     let spec_id = fork_to_spec_id(test_case.network);
     let mut cfg = CfgEnv::default();
     cfg.set_spec_and_mainnet_gas_params(spec_id);
+    // EIP-8246 applies at every spec by default. Ethereum's expected results apply it from
+    // Amsterdam only.
+    cfg.amsterdam_eip8246_disabled = !spec_id.is_enabled_in(SpecId::AMSTERDAM);
 
     // Genesis block is not used yet.
     let mut parent_block_hash = Some(test_case.genesis_block_header.hash);

@@ -142,6 +142,10 @@ impl JournalTr for Backend {
             .set_eip7708_config(disabled, eip8246_delayed_clear_disabled);
     }
 
+    fn set_eip8246_disabled(&mut self, disabled: bool) {
+        self.journaled_state.set_eip8246_disabled(disabled);
+    }
+
     fn touch_account(&mut self, address: Address) {
         self.journaled_state.touch_account(address);
     }

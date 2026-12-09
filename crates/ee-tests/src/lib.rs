@@ -31,7 +31,7 @@ mod reserved_addresses;
 mod history_storage;
 
 #[cfg(test)]
-mod selfdestruct_burn;
+mod eip8246;
 
 #[cfg(test)]
 mod eip2780;

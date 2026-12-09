@@ -47,6 +47,7 @@ fn sync_cfg_to_journal<CFG: Cfg, JOURNAL: JournalTr>(cfg: &CFG, journal: &mut JO
         cfg.is_eip7708_disabled(),
         cfg.is_eip8246_delayed_clear_disabled(),
     );
+    journal.set_eip8246_disabled(cfg.is_eip8246_disabled());
 }
 
 impl<

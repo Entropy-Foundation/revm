@@ -325,6 +325,9 @@ pub fn execute_test_suite(
             }
 
             cfg.set_spec_and_mainnet_gas_params(spec_name.to_spec_id());
+            // EIP-8246 applies at every spec by default. Ethereum's expected results apply it
+            // from Amsterdam only.
+            cfg.amsterdam_eip8246_disabled = !cfg.spec().is_enabled_in(SpecId::AMSTERDAM);
 
             // Configure max blobs per spec
             if cfg.spec().is_enabled_in(SpecId::OSAKA) {
