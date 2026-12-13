@@ -105,21 +105,30 @@ interface ICoreFacet {
         string details
     );
 
-    /// @notice Emitted when `removeRegisteredTask` names a task that does not exist, for either
-    /// reason, and removes nothing (#4636).
-    /// @dev taskIndex is topic 1; reason is in the log data.
-    event TaskRemovalSkipped(uint64 indexed taskIndex, LibCommon.TaskRemovalReason reason);
+    /// @notice Emitted when `removeRegisteredTask` returns without removing the task, because the
+    /// registry state the record was derived from has moved on: the cycle is not STARTED, it is
+    /// later than the record's, the task does not exist, or (CONFIG_UPDATE) this block's EVM gas
+    /// config admits the task (#4636, Entropy-Foundation/smr-moonshot#5584). See
+    /// {LibCommon.TaskRemovalSkipReason}.
+    /// @dev taskIndex is topic 1; reason (the record's removal reason) and skipReason are in the
+    /// log data.
+    event TaskRemovalSkipped(
+        uint64 indexed taskIndex,
+        LibCommon.TaskRemovalReason reason,
+        LibCommon.TaskRemovalSkipReason skipReason
+    );
 
     /// @notice Emitted when a task is removed because the EVM gas config of the executing block's
     /// epoch no longer admits its transaction: its maxGasAmount is above txGasLimitCap, or it is a
     /// UST whose gasPriceCap is below minGasPrice (#4087).
-    /// @dev Emitted on a TaskRemovalReason.CONFIG_UPDATE removal during the cycle, with
-    /// cycleFeeRefund the task's whole fee for the remaining cycle time, and when processTasks
-    /// drops the task at a cycle transition, with cycleFeeRefund 0: the ended cycle's fee was
-    /// earned and the new cycle's fee has not been charged. depositRefund is the whole deposit of
-    /// a UST and 0 for a GST, which pays none; at a cycle transition it is 0 if the deposit could
-    /// not be transferred, which an ErrorUnlockTaskDepositFee or ErrorInsufficientBalanceToRefund
-    /// event then records.
+    /// @dev Emitted on a TaskRemovalReason.CONFIG_UPDATE removal during the cycle, and when
+    /// processTasks drops the task at a cycle transition. The two amounts are what was paid.
+    /// During the cycle the refund owed is the task's whole fee for the remaining cycle time and
+    /// its whole deposit; at a cycle transition it is the deposit only, as the ended cycle's fee
+    /// was earned and the new cycle's fee has not been charged. A GST pays no fee and no deposit.
+    /// A part that could not be unlocked or paid is reported as 0, and an
+    /// ErrorUnlockTaskDepositFee, ErrorUnlockTaskCycleFee or ErrorInsufficientBalanceToRefund
+    /// event records it.
     event TaskRemovedByConfigUpdate(
         uint64 indexed taskIndex,
         address indexed owner,

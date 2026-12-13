@@ -193,18 +193,23 @@ contract ConfigUpdateRemovalTest is BaseDiamondTest {
         assertEq(IRegistryViewFacet(diamondAddr).getCycleLockedFees(), CYCLE_FEE);
     }
 
-    /// @dev A task the current figures admit is left untouched and nothing is emitted, so a record
-    /// scheduled under figures that changed again before it executed has no effect.
+    /// @dev A task the current figures admit is left untouched and the record is skipped with
+    /// ADMITTED_BY_GAS_CONFIG, so a record scheduled under figures that changed again before it
+    /// executed has no effect other than the skip event.
     function testATaskTheGasConfigAdmitsIsNotRemoved() public {
         registerUst(diamondAddr, 2450);
         registerUst(diamondAddr, 2450);
         processCycleTransition(diamondAddr, twoIndexes());
         uint256 aliceBefore = wsupra.balanceOf(alice);
 
+        vm.expectEmit(true, true, true, true, diamondAddr);
+        emit ICoreFacet.TaskRemovalSkipped(
+            0, LibCommon.TaskRemovalReason.CONFIG_UPDATE, LibCommon.TaskRemovalSkipReason.ADMITTED_BY_GAS_CONFIG
+        );
         vm.recordLogs();
         removeForConfigUpdate(2, 0);
 
-        assertEq(vm.getRecordedLogs().length, 0);
+        assertEq(vm.getRecordedLogs().length, 1);
         assertTrue(IRegistryViewFacet(diamondAddr).ifTaskExists(0));
         assertEq(wsupra.balanceOf(alice), aliceBefore);
         assertEq(IRegistryViewFacet(diamondAddr).getCycleLockedFees(), 2 * CYCLE_FEE);
@@ -218,13 +223,13 @@ contract ConfigUpdateRemovalTest is BaseDiamondTest {
         EvmGasConfigMock.mockTxGasLimitCap(vm, 50_000);
         uint256 registryBefore = wsupra.balanceOf(diamondAddr);
         vm.expectEmit(diamondAddr);
-        emit ICoreFacet.TaskRemovalSkipped(7, LibCommon.TaskRemovalReason.CONFIG_UPDATE);
+        emit ICoreFacet.TaskRemovalSkipped(7, LibCommon.TaskRemovalReason.CONFIG_UPDATE, LibCommon.TaskRemovalSkipReason.TASK_NOT_FOUND);
 
         vm.recordLogs();
         removeForConfigUpdate(2, 7);
         assertEq(vm.getRecordedLogs().length, 1);
         vm.expectEmit(diamondAddr);
-        emit ICoreFacet.TaskRemovalSkipped(7, LibCommon.TaskRemovalReason.ERROR);
+        emit ICoreFacet.TaskRemovalSkipped(7, LibCommon.TaskRemovalReason.ERROR, LibCommon.TaskRemovalSkipReason.TASK_NOT_FOUND);
 
         vm.recordLogs();
         vm.prank(LibUtils.VM_SIGNER);
@@ -262,10 +267,14 @@ contract ConfigUpdateRemovalTest is BaseDiamondTest {
         processCycleTransition(diamondAddr, singleIndex(0));
         EvmGasConfigMock.mockMinGasPrice(vm, 5 gwei);
 
+        vm.expectEmit(true, true, true, true, diamondAddr);
+        emit ICoreFacet.TaskRemovalSkipped(
+            0, LibCommon.TaskRemovalReason.CONFIG_UPDATE, LibCommon.TaskRemovalSkipReason.ADMITTED_BY_GAS_CONFIG
+        );
         vm.recordLogs();
         removeForConfigUpdate(2, 0);
 
-        assertEq(vm.getRecordedLogs().length, 0);
+        assertEq(vm.getRecordedLogs().length, 1);
         assertTrue(IRegistryViewFacet(diamondAddr).ifSysTaskExists(0));
     }
 
@@ -312,8 +321,11 @@ contract ConfigUpdateRemovalTest is BaseDiamondTest {
         assertEq(IRegistryViewFacet(diamondAddr).getGasCommittedForNextCycle(), TASK_GAS);
     }
 
-    /// @dev The caller and cycle-state guards of removeRegisteredTask apply to CONFIG_UPDATE.
-    function testConfigUpdateKeepsTheCallerAndStateGuards() public {
+    /// @dev The caller and cycle-index checks and the cycle-state skip of removeRegisteredTask
+    /// apply to CONFIG_UPDATE as they do to ERROR: a record naming a later cycle reverts, and one
+    /// that runs once the cycle has ended emits TaskRemovalSkipped with the record's reason and
+    /// removes nothing.
+    function testConfigUpdateKeepsTheCallerCheckAndTheStateSkips() public {
         registerUst(diamondAddr, 2450);
         EvmGasConfigMock.mockTxGasLimitCap(vm, 50_000);
 
@@ -329,7 +341,10 @@ contract ConfigUpdateRemovalTest is BaseDiamondTest {
         vm.prank(LibUtils.VM_SIGNER, LibUtils.VM_SIGNER);
         ICoreFacet(diamondAddr).monitorCycleEnd();
 
-        vm.expectRevert(ICoreFacet.InvalidOperationForCurrentCycleState.selector);
+        vm.expectEmit(diamondAddr);
+        emit ICoreFacet.TaskRemovalSkipped(
+            0, LibCommon.TaskRemovalReason.CONFIG_UPDATE, LibCommon.TaskRemovalSkipReason.CYCLE_NOT_STARTED
+        );
         removeForConfigUpdate(index, 0);
         assertTrue(IRegistryViewFacet(diamondAddr).ifTaskExists(0));
     }

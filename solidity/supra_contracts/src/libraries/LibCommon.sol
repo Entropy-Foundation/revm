@@ -105,6 +105,31 @@ library LibCommon {
         CONFIG_UPDATE
     }
 
+    /// @notice Why `removeRegisteredTask` returned without removing the task it names. The
+    /// registry state the VM signer's record was derived from has moved on, and the task is
+    /// left to the path that now owns it (Entropy-Foundation/smr-moonshot#5584).
+    /// @dev TASK_NOT_FOUND: the task no longer exists; it was removed before the record ran, by
+    ///      its owner, by the registry owner or by an earlier record (#4636).
+    ///      CYCLE_NOT_STARTED: the cycle is not STARTED. In FINISHED or SUSPENDED the transition's
+    ///      processTasks records handle every task, including this one, and in READY no task is
+    ///      registered. A cycle suspended because automation was disabled is this case.
+    ///      STALE_CYCLE_INDEX: the cycle is STARTED and the record was derived in an earlier cycle;
+    ///      the task, if it still exists, went through a transition since. A record naming a
+    ///      later cycle than the registry's is not stale but invalid, and reverts.
+    ///      ADMITTED_BY_GAS_CONFIG: a CONFIG_UPDATE removal of a task that the EVM gas config
+    ///      served for this block admits; the figures changed again after the node scheduled the
+    ///      record.
+    ///      {CoreFacet.removeRegisteredTask} checks them in the order CYCLE_NOT_STARTED,
+    ///      STALE_CYCLE_INDEX, TASK_NOT_FOUND, ADMITTED_BY_GAS_CONFIG, and reports the first that
+    ///      applies. Values are appended only: indexers decode the ordinal from
+    ///      TaskRemovalSkipped's data.
+    enum TaskRemovalSkipReason {
+        TASK_NOT_FOUND,
+        CYCLE_NOT_STARTED,
+        STALE_CYCLE_INDEX,
+        ADMITTED_BY_GAS_CONFIG
+    }
+
     /// @notice How much of a removed task's locked funds is paid back to its owner.
     /// @dev PARTIAL: the whole deposit and half of the fee for the remaining cycle time, or half
     ///      the deposit for a PENDING task. `stopTasks`, `stopSystemTasks`, the registry owner's
@@ -436,7 +461,18 @@ library LibCommon {
         AppStorage storage s = LibAppStorage.appStorage();
         return s.cycleState == LibCommon.CycleState.STARTED;
     }
-    
+
+    /// @notice Whether a cycle transition is pending: the cycle is FINISHED or SUSPENDED, whether
+    /// or not any of its processTasks batches has run yet.
+    /// @dev Both states are entered only with transition work set up (LibCore.onCycleEndInternal,
+    ///      LibCore.tryMoveToSuspendedState) and are left when the last processTasks batch
+    ///      finalizes it, for STARTED or READY. Not to be confused with
+    ///      LibCore.hasTransitionProcessedTasks, which tells whether a batch has already run.
+    function isCycleTransitionPending() internal view returns (bool) {
+        LibCommon.CycleState state = LibAppStorage.appStorage().cycleState;
+        return state == LibCommon.CycleState.FINISHED || state == LibCommon.CycleState.SUSPENDED;
+    }
+
     /// @notice Returns the cycle end time.
     function getCycleEndTime() internal view returns (uint64 cycleEndTime) {
         AppStorage storage s = LibAppStorage.appStorage();

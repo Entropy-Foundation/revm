@@ -109,7 +109,7 @@ contract CoreFacet is ICoreFacet, IFacetSelectors {
         if (!s.automationEnabled) { revert AlreadyDisabled(); }
 
         s.automationEnabled = false;
-        if (LibCommon.isCycleStarted() || (s.cycleState == LibCommon.CycleState.FINISHED && !LibCore.isTransitionInProgress())) {
+        if (LibCommon.isCycleStarted() || (s.cycleState == LibCommon.CycleState.FINISHED && !LibCore.hasTransitionProcessedTasks())) {
             LibCore.tryMoveToSuspendedState();
         }
         emit AutomationDisabled(s.automationEnabled);
@@ -121,21 +121,37 @@ contract CoreFacet is ICoreFacet, IFacetSelectors {
     ///      admits an active task's transaction. Do not Remove this selector via diamondCut
     ///      post-genesis; Replace (to ship a fix) is fine.
     ///
-    ///      Either reason is a no-op for a task that no longer exists; it emits
-    ///      TaskRemovalSkipped. Such a task was removed before the record runs: by its owner or
-    ///      the registry owner in an earlier user transaction, or by an earlier record. A record
-    ///      runs before the user transactions of its block, and the node reschedules a record that
-    ///      is not executed into a later block.
+    ///      A record whose registry state has moved on returns without removing and emits
+    ///      TaskRemovalSkipped with a {LibCommon.TaskRemovalSkipReason}, for either reason. The
+    ///      checks run in this order and the first that applies is reported:
+    ///      - CYCLE_NOT_STARTED: the cycle is not STARTED. A block's prologue can end the cycle
+    ///        before the record runs, and disabling automation suspends a started cycle; the
+    ///        transition's processTasks records then handle the task.
+    ///      - STALE_CYCLE_INDEX: `_cycleIndex` is below the cycle's index: the record was derived
+    ///        in an earlier cycle. A `_cycleIndex` above it names a cycle that has not started,
+    ///        which no record can be derived in, and reverts with InvalidInputCycleIndex.
+    ///      - TASK_NOT_FOUND: the task no longer exists. It was removed before the record runs: by
+    ///        its owner or the registry owner in an earlier user transaction, or by an earlier
+    ///        record. A record runs before the user transactions of its block.
+    ///      - ADMITTED_BY_GAS_CONFIG: a CONFIG_UPDATE record for a task this block's EVM gas config
+    ///        admits.
+    ///      A skip succeeds, so the node does not treat it as a failed record
+    ///      (Entropy-Foundation/smr-moonshot#5584).
     ///
     ///      ERROR removes the task and refunds half of the remaining current-cycle fee and the
     ///      whole deposit; it emits TaskRemovedBySystem. The node schedules it only for a task it
     ///      executes, which is ACTIVE or CANCELLED.
     ///
     ///      CONFIG_UPDATE removes the task only if the EVM gas config served by
-    ///      {LibEvmGasConfig} for this block does not admit it, and is a no-op otherwise, so the
-    ///      record stays correct if the figures change again between the node scheduling it and
-    ///      its execution. It refunds the whole remaining current-cycle fee and the whole deposit,
+    ///      {LibEvmGasConfig} for this block does not admit it, and is skipped otherwise
+    ///      (ADMITTED_BY_GAS_CONFIG), so the record stays correct if the figures change again
+    ///      between the node scheduling it and its execution. It refunds the whole remaining current-cycle fee and the whole deposit,
     ///      nothing for a GST, and emits TaskRemovedByConfigUpdate (#4087).
+    ///
+    ///      The refund does not decide the removal, for either reason: a step of it that cannot
+    ///      be made (unlocking the deposit or the cycle fee, or paying the owner from the
+    ///      registry's balance) emits its error event from {LibAccounting} and is not paid, and
+    ///      the task is removed. The error event is the only record of that refund.
     /// @param _cycleIndex index of the current cycle.
     /// @param _taskIndex index of the task to remove.
     /// @param _reason why the task is removed; selects the refund policy.
@@ -151,11 +167,25 @@ contract CoreFacet is ICoreFacet, IFacetSelectors {
         msg.sender.enforceIsVmSigner();
 
         AppStorage storage s = LibAppStorage.appStorage();
-        // Check if automation is enabled and cycle is started, else revert with invalid operation error.
-        // This will give clear feedback to downstream users on requested action status.
-        if (!s.automationEnabled || !LibCommon.isCycleStarted()) { revert InvalidOperationForCurrentCycleState(); }
-        // If cycle index doesn't match, revert.
-        if (s.index != _cycleIndex) { revert InvalidInputCycleIndex(); }
+        // The cycle state is checked first: outside STARTED the transition owns every task, so
+        // neither the record's cycle index nor the task's existence decides anything.
+        if (!LibCommon.isCycleStarted()) {
+            emit TaskRemovalSkipped(_taskIndex, _reason, LibCommon.TaskRemovalSkipReason.CYCLE_NOT_STARTED);
+            return;
+        }
+        // Every path that leaves automation disabled moves a STARTED cycle to SUSPENDED or READY
+        // in the same call (disableAutomation, the transition's finalization), so a STARTED cycle
+        // has automation enabled. A state that breaks this is a registry defect, and the record
+        // fails rather than acting on it.
+        if (!s.automationEnabled) { revert InvalidOperationForCurrentCycleState(); }
+        // A record is derived in a started cycle and runs in the same or a later one, so an index
+        // below the registry's is a record the transition has overtaken, and one above it cannot
+        // have been derived from this registry's state.
+        if (_cycleIndex > s.index) { revert InvalidInputCycleIndex(); }
+        if (_cycleIndex < s.index) {
+            emit TaskRemovalSkipped(_taskIndex, _reason, LibCommon.TaskRemovalSkipReason.STALE_CYCLE_INDEX);
+            return;
+        }
 
         LibCore.handleTasksRemoval(_taskIndex, _reason, _details);
     }
