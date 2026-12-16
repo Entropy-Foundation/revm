@@ -138,6 +138,13 @@ contract CoreFacet is ICoreFacet, IFacetSelectors {
     ///      A skip succeeds, so the node does not treat it as a failed record
     ///      (Entropy-Foundation/smr-moonshot#5584).
     ///
+    ///      This function relies on a requirement of the cycle state machine: a cycle is STARTED
+    ///      only while automation is enabled. Every path that disables automation moves a STARTED
+    ///      cycle to SUSPENDED or READY in the same call (disableAutomation, and the finalization
+    ///      of a transition during which automation was disabled), so CYCLE_NOT_STARTED covers a
+    ///      record that runs after automation was disabled. A change that lets a cycle be STARTED
+    ///      with automation disabled must decide what this removal does in that state.
+    ///
     ///      ERROR removes the task and refunds half of the remaining current-cycle fee and the
     ///      whole deposit; it emits TaskRemovedBySystem. The node schedules it only for a task it
     ///      executes, which is ACTIVE or CANCELLED.
@@ -173,11 +180,6 @@ contract CoreFacet is ICoreFacet, IFacetSelectors {
             emit TaskRemovalSkipped(_taskIndex, _reason, LibCommon.TaskRemovalSkipReason.CYCLE_NOT_STARTED);
             return;
         }
-        // Every path that leaves automation disabled moves a STARTED cycle to SUSPENDED or READY
-        // in the same call (disableAutomation, the transition's finalization), so a STARTED cycle
-        // has automation enabled. A state that breaks this is a registry defect, and the record
-        // fails rather than acting on it.
-        if (!s.automationEnabled) { revert InvalidOperationForCurrentCycleState(); }
         // A record is derived in a started cycle and runs in the same or a later one, so an index
         // below the registry's is a record the transition has overtaken, and one above it cannot
         // have been derived from this registry's state.

@@ -10,7 +10,7 @@ import {ICoreFacet} from "../src/interfaces/ICoreFacet.sol";
 import {ICoreViewFacet} from "../src/interfaces/ICoreViewFacet.sol";
 import {IDiamondLoupe} from "../src/interfaces/IDiamondLoupe.sol";
 import {IRegistryStatus} from "../src/interfaces/IRegistryStatus.sol";
-import {AppStorage, Config, LibAppStorage, RegistryState} from "../src/libraries/LibAppStorage.sol";
+import {Config, LibAppStorage, RegistryState} from "../src/libraries/LibAppStorage.sol";
 import {EvmGasConfigMock} from "./EvmGasConfigMock.sol";
 import {LibCommon} from "../src/libraries/LibCommon.sol";
 import {LibUtils} from "../src/libraries/LibUtils.sol";
@@ -1149,28 +1149,6 @@ contract CoreFacetTest is BaseDiamondTest {
         processCycleTransition(diamondAddr, singleTask(0));
         assertOnlySkipped(removeAsVmSignerRecordingLogs(1, 7), 7, LibCommon.TaskRemovalSkipReason.STALE_CYCLE_INDEX);
         assertOnlySkipped(removeAsVmSignerRecordingLogs(2, 7), 7, LibCommon.TaskRemovalSkipReason.TASK_NOT_FOUND);
-    }
-
-    /// @dev A STARTED cycle with automation disabled is not a state the registry reaches; a record
-    /// that meets it reverts with InvalidOperationForCurrentCycleState and removes nothing. The
-    /// state is written directly: automationEnabled is the lowest byte of AppStorage's first slot.
-    function testRemoveRegisteredTaskRevertsWhenStartedWithAutomationDisabled() public {
-        registerUst(diamondAddr, 2450);
-        AppStorage storage s = LibAppStorage.appStorage();
-        bytes32 slot;
-        assembly {
-            slot := s.slot
-        }
-        uint256 word = uint256(vm.load(diamondAddr, slot));
-        vm.store(diamondAddr, slot, bytes32(word & ~uint256(0xff)));
-        assertFalse(ICoreViewFacet(diamondAddr).isAutomationEnabled(), "slot of automationEnabled");
-        (,,, LibCommon.CycleState state) = ICoreViewFacet(diamondAddr).getCycleInfo();
-        assertEq(uint8(state), uint8(LibCommon.CycleState.STARTED));
-
-        vm.expectRevert(ICoreFacet.InvalidOperationForCurrentCycleState.selector);
-        vm.prank(LibUtils.VM_SIGNER);
-        ICoreFacet(diamondAddr).removeRegisteredTask(1, 0, LibCommon.TaskRemovalReason.ERROR, "Predicate failed");
-        assertTrue(IRegistryViewFacet(diamondAddr).ifTaskExists(0));
     }
 
     /// @dev Disabling automation suspends the started cycle. A record that runs then removes

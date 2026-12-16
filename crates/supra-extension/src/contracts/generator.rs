@@ -680,7 +680,7 @@ mod tests {
             ),
             (
                 "CoreFacet",
-                b256!("2f5ebb0c3190b68296b14e2f71691edc227ac1b0739cdf8f406862a7ec16fd7f"),
+                b256!("6de08c65b239d716077c1c2f4c0fcae854a0d801a00bf900df2d6bc179ec36dd"),
             ),
             (
                 "CoreViewFacet",
