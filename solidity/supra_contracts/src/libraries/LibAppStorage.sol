@@ -176,6 +176,14 @@ struct RegistryState {
     // LibCore.compactOrderedTaskIdsIfSparse, which keeps it below 7/3 of the registry capacity
     // (Entropy-Foundation/smr-moonshot#4920). uint64 task IDs, four per slot.
     uint64[] orderedTaskIds;
+    // A stored task is written in full once, by registration (LibRegistry), and after that only
+    // in three ways: its taskState updates (PENDING to ACTIVE at a transition, ACTIVE to
+    // CANCELLED on cancellation), its deletion (LibCommon.removeTask), or a diamond cut, whose
+    // initialiser runs in this storage. The node relies on this: it keeps the transaction it
+    // builds for a task across blocks, refuses only a PENDING task, and clears what it keeps
+    // when the registry emits DiamondCut (LibDiamond.diamondCut). A new write to a stored task's
+    // other fields outside a cut would leave a running node building from stale values while a
+    // restarted node reads the new ones (Entropy-Foundation/smr-moonshot#5584).
     mapping(uint64 => TaskMetadata) tasks;
     mapping(address => EnumerableSet.UintSet) addressToTasks;
 }

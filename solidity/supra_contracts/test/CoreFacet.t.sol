@@ -10,7 +10,8 @@ import {ICoreFacet} from "../src/interfaces/ICoreFacet.sol";
 import {ICoreViewFacet} from "../src/interfaces/ICoreViewFacet.sol";
 import {IDiamondLoupe} from "../src/interfaces/IDiamondLoupe.sol";
 import {IRegistryStatus} from "../src/interfaces/IRegistryStatus.sol";
-import {Config} from "../src/libraries/LibAppStorage.sol";
+import {Config, LibAppStorage, RegistryState} from "../src/libraries/LibAppStorage.sol";
+import {EvmGasConfigMock} from "./EvmGasConfigMock.sol";
 import {LibCommon} from "../src/libraries/LibCommon.sol";
 import {LibUtils} from "../src/libraries/LibUtils.sol";
 import {LibDiamond} from "../src/libraries/LibDiamond.sol";
@@ -1091,89 +1092,240 @@ contract CoreFacetTest is BaseDiamondTest {
         ICoreFacet(diamondAddr).removeRegisteredTask(2, taskIndex, LibCommon.TaskRemovalReason.ERROR, reason);
     }
 
-    /// @dev Test to ensure 'removeRegisteredTask' reverts if cycle index is incorrect.
-    function testRemoveRegisteredTasksRevertsIfCycleIndexIncorrect() public {
+    // ::::::::::::::::::::::::::::::::::::::::: 'removeRegisteredTask' skips (Entropy-Foundation/smr-moonshot#5584) :::::::::::::::::::::::::::::::::::::::::
+
+    /// @dev Calls removeRegisteredTask as the VM signer with reason ERROR and returns the logs it
+    /// emitted, the way the node reads the record's receipt.
+    function removeAsVmSignerRecordingLogs(uint64 _cycleIndex, uint64 _taskIndex) internal returns (Vm.Log[] memory logs) {
+        vm.recordLogs();
+        vm.prank(LibUtils.VM_SIGNER);
+        ICoreFacet(diamondAddr).removeRegisteredTask(_cycleIndex, _taskIndex, LibCommon.TaskRemovalReason.ERROR, "Predicate failed");
+        logs = vm.getRecordedLogs();
+    }
+
+    /// @dev Asserts that `_logs` is exactly one TaskRemovalSkipped from the registry for
+    /// `_taskIndex`, with reason ERROR and `_skipReason`: a skip changes nothing else.
+    function assertOnlySkipped(Vm.Log[] memory _logs, uint64 _taskIndex, LibCommon.TaskRemovalSkipReason _skipReason) internal view {
+        assertEq(_logs.length, 1, "a skip emits only TaskRemovalSkipped");
+        Vm.Log memory log = findLog(_logs, diamondAddr, ICoreFacet.TaskRemovalSkipped.selector);
+        assertEq(log.topics[1], bytes32(uint256(_taskIndex)), "topic1 is taskIndex");
+        (LibCommon.TaskRemovalReason reason, LibCommon.TaskRemovalSkipReason skipReason) =
+            abi.decode(log.data, (LibCommon.TaskRemovalReason, LibCommon.TaskRemovalSkipReason));
+        assertEq(uint8(reason), uint8(LibCommon.TaskRemovalReason.ERROR), "reason");
+        assertEq(uint8(skipReason), uint8(_skipReason), "skipReason");
+    }
+
+    /// @dev A record derived in an earlier cycle removes nothing and is skipped with
+    /// STALE_CYCLE_INDEX, after the task went through the transition that the record did not see.
+    function testRemoveRegisteredTaskSkipsAStaleCycleIndex() public {
+        registerUst(diamondAddr, 2450);
+        processCycleTransition(diamondAddr, singleTask(0));
+        (uint64 index,,,) = ICoreViewFacet(diamondAddr).getCycleInfo();
+        assertEq(index, 2);
+        uint256 registryBalance = wsupra.balanceOf(diamondAddr);
+
+        assertOnlySkipped(removeAsVmSignerRecordingLogs(1, 0), 0, LibCommon.TaskRemovalSkipReason.STALE_CYCLE_INDEX);
+        assertOnlySkipped(removeAsVmSignerRecordingLogs(0, 0), 0, LibCommon.TaskRemovalSkipReason.STALE_CYCLE_INDEX);
+
+        assertTrue(IRegistryViewFacet(diamondAddr).ifTaskExists(0));
+        assertEq(wsupra.balanceOf(diamondAddr), registryBalance);
+    }
+
+    /// @dev A record naming a cycle later than the registry's cannot have been derived from its
+    /// state, and reverts with InvalidInputCycleIndex rather than being skipped.
+    function testRemoveRegisteredTaskRevertsOnALaterCycleIndex() public {
         registerUst(diamondAddr, 2450);
 
         vm.expectRevert(ICoreFacet.InvalidInputCycleIndex.selector);
-
-        uint64  taskIndex = 0;
-        string memory reason = "Predicate failed";
-
-        vm.startPrank(LibUtils.VM_SIGNER, LibUtils.VM_SIGNER);
-        ICoreFacet(diamondAddr).removeRegisteredTask(2, taskIndex, LibCommon.TaskRemovalReason.ERROR, reason);
+        vm.prank(LibUtils.VM_SIGNER);
+        ICoreFacet(diamondAddr).removeRegisteredTask(2, 0, LibCommon.TaskRemovalReason.ERROR, "Predicate failed");
+        assertTrue(IRegistryViewFacet(diamondAddr).ifTaskExists(0));
     }
 
-    /// @dev Test to ensure 'removeRegisteredTask' reverts if cycle index is incorrect.
-    function testRemoveRegisteredTasksRevertsIfCycleIndexIncorrect2() public {
+    /// @dev The cycle index is checked before the task's existence: a stale record for a task
+    /// that does not exist reports STALE_CYCLE_INDEX, and a current one TASK_NOT_FOUND.
+    function testRemoveRegisteredTaskReportsAStaleCycleIndexBeforeAMissingTask() public {
         registerUst(diamondAddr, 2450);
-
-        vm.expectRevert(ICoreFacet.InvalidInputCycleIndex.selector);
-
-        uint64  taskIndex = 0;
-        string memory reason = "Predicate failed";
-
-        vm.startPrank(LibUtils.VM_SIGNER, LibUtils.VM_SIGNER);
-        ICoreFacet(diamondAddr).removeRegisteredTask(0, taskIndex, LibCommon.TaskRemovalReason.ERROR, reason);
+        processCycleTransition(diamondAddr, singleTask(0));
+        assertOnlySkipped(removeAsVmSignerRecordingLogs(1, 7), 7, LibCommon.TaskRemovalSkipReason.STALE_CYCLE_INDEX);
+        assertOnlySkipped(removeAsVmSignerRecordingLogs(2, 7), 7, LibCommon.TaskRemovalSkipReason.TASK_NOT_FOUND);
     }
 
-    /// @dev Test to ensure 'removeRegisteredTask' reverts when automation is disabled (cycle not STARTED).
-    function testRemoveRegisteredTaskRevertsWhenAutomationDisabled() public {
+    /// @dev Disabling automation suspends the started cycle. A record that runs then removes
+    /// nothing and is skipped with CYCLE_NOT_STARTED, ahead of the cycle-index and task checks;
+    /// the suspension's processTasks batch then removes and refunds the task.
+    function testRemoveRegisteredTaskSkipsWhenAutomationDisabled() public {
         registerUst(diamondAddr, 2450);
 
         vm.prank(admin);
         ICoreFacet(diamondAddr).disableAutomation();
+        (uint64 index,,, LibCommon.CycleState state) = ICoreViewFacet(diamondAddr).getCycleInfo();
+        assertEq(uint8(state), uint8(LibCommon.CycleState.SUSPENDED));
 
+        assertOnlySkipped(removeAsVmSignerRecordingLogs(index, 0), 0, LibCommon.TaskRemovalSkipReason.CYCLE_NOT_STARTED);
+        assertOnlySkipped(removeAsVmSignerRecordingLogs(index + 5, 0), 0, LibCommon.TaskRemovalSkipReason.CYCLE_NOT_STARTED);
+        assertOnlySkipped(removeAsVmSignerRecordingLogs(index, 7), 7, LibCommon.TaskRemovalSkipReason.CYCLE_NOT_STARTED);
         assertTrue(IRegistryViewFacet(diamondAddr).ifTaskExists(0));
-
-        vm.expectRevert(ICoreFacet.InvalidOperationForCurrentCycleState.selector);
-        vm.prank(LibUtils.VM_SIGNER);
-        ICoreFacet(diamondAddr).removeRegisteredTask(1, 0, LibCommon.TaskRemovalReason.ERROR, "Predicate failed");
-
-        assertTrue(IRegistryViewFacet(diamondAddr).ifTaskExists(0));
-    }
-
-    /// @dev Test to ensure 'removeRegisteredTask' reverts when the cycle is FINISHED (mid-transition),
-    /// not just when automation is disabled. Without this guard, a removal landing mid-transition would
-    /// desync markTaskProcessed's expected-order bookkeeping and permanently wedge the cycle transition
-    /// (every subsequent processTasks call would revert with OutOfOrderTaskProcessingRequest).
-    function testRemoveRegisteredTaskRevertsWhenCycleFinished() public {
-        registerUst(diamondAddr, 2450);
-
-        (uint64 indexBefore, uint64 start, uint64 duration,) = ICoreViewFacet(diamondAddr).getCycleInfo();
-        vm.warp(start + duration);
 
         vm.prank(LibUtils.VM_SIGNER, LibUtils.VM_SIGNER);
-        ICoreFacet(diamondAddr).monitorCycleEnd();
+        ICoreFacet(diamondAddr).processTasks(index, singleTask(0));
+        assertFalse(IRegistryViewFacet(diamondAddr).ifTaskExists(0));
+        (,,, state) = ICoreViewFacet(diamondAddr).getCycleInfo();
+        assertEq(uint8(state), uint8(LibCommon.CycleState.READY));
+    }
 
+    /// @dev A record that runs after the block's prologue ended the cycle (FINISHED) removes
+    /// nothing and is skipped with CYCLE_NOT_STARTED. The task stays in the transition's expected
+    /// list, so the transition's processTasks completes and charges it for the new cycle.
+    function testRemoveRegisteredTaskSkipsWhenCycleFinished() public {
+        registerUst(diamondAddr, 2450);
+        uint64 indexBefore = endCycleAsVmSigner(diamondAddr);
         (,,, LibCommon.CycleState stateAfter) = ICoreViewFacet(diamondAddr).getCycleInfo();
         assertEq(uint8(stateAfter), uint8(LibCommon.CycleState.FINISHED));
 
-        vm.expectRevert(ICoreFacet.InvalidOperationForCurrentCycleState.selector);
-        vm.prank(LibUtils.VM_SIGNER);
-        ICoreFacet(diamondAddr).removeRegisteredTask(indexBefore, 0, LibCommon.TaskRemovalReason.ERROR, "Predicate failed");
-
+        assertOnlySkipped(removeAsVmSignerRecordingLogs(indexBefore, 0), 0, LibCommon.TaskRemovalSkipReason.CYCLE_NOT_STARTED);
         assertTrue(IRegistryViewFacet(diamondAddr).ifTaskExists(0));
+
+        vm.prank(LibUtils.VM_SIGNER, LibUtils.VM_SIGNER);
+        ICoreFacet(diamondAddr).processTasks(indexBefore + 1, singleTask(0));
+        (uint64 indexAfter,,, LibCommon.CycleState state) = ICoreViewFacet(diamondAddr).getCycleInfo();
+        assertEq(indexAfter, indexBefore + 1);
+        assertEq(uint8(state), uint8(LibCommon.CycleState.STARTED));
+        assertEq(IRegistryViewFacet(diamondAddr).getActiveTaskIds().length, 1);
     }
 
-    /// @notice Test to ensure removeRegisteredTask reverts with InsufficientBalanceForRefund if registry has insufficient balance.
-    function testRemoveRegisteredTaskRevertsIfInsufficientBalance() public {
+    /// @dev In READY (automation disabled with an empty registry) a record is skipped with
+    /// CYCLE_NOT_STARTED.
+    function testRemoveRegisteredTaskSkipsWhenReady() public {
+        vm.prank(admin);
+        ICoreFacet(diamondAddr).disableAutomation();
+        (uint64 index,,, LibCommon.CycleState state) = ICoreViewFacet(diamondAddr).getCycleInfo();
+        assertEq(uint8(state), uint8(LibCommon.CycleState.READY));
+
+        assertOnlySkipped(removeAsVmSignerRecordingLogs(index, 0), 0, LibCommon.TaskRemovalSkipReason.CYCLE_NOT_STARTED);
+    }
+
+    // ::::::::::::::::::::::::::::::::::: 'removeRegisteredTask' refunds that cannot be made (Entropy-Foundation/smr-moonshot#5584) :::::::::::::::::::::::::::::::::::
+
+    /// @dev Storage slot of a field of the registry's RegistryState, `_offset` slots from its base:
+    /// 0 is cycleLockedFees and 1 totalDepositedAutomationFees (LibAppStorage.sol).
+    function registryStateSlot(uint256 _offset) internal view returns (bytes32) {
+        RegistryState storage rs = LibAppStorage.registryState();
+        uint256 base;
+        assembly {
+            base := rs.slot
+        }
+        return bytes32(base + _offset);
+    }
+
+    /// @dev Counts the registry's logs with `_topic0` whose topic 3 is `_topic3`, or all of them
+    /// when `_anyTopic3` is set.
+    function countRegistryLogs(Vm.Log[] memory _logs, bytes32 _topic0, bool _anyTopic3, uint256 _topic3)
+        internal
+        view
+        returns (uint256 count)
+    {
+        for (uint256 i; i < _logs.length; i++) {
+            if (_logs[i].emitter != diamondAddr || _logs[i].topics.length == 0 || _logs[i].topics[0] != _topic0) {
+                continue;
+            }
+            if (!_anyTopic3 && (_logs[i].topics.length < 4 || _logs[i].topics[3] != bytes32(_topic3))) {
+                continue;
+            }
+            count++;
+        }
+    }
+
+    /// @dev A registry whose balance does not cover the refund still removes the task: each part
+    /// of the refund it cannot pay emits ErrorInsufficientBalanceToRefund (type 1 for the cycle
+    /// fee, 0 for the deposit), the locked totals are released, and TaskRemovedBySystem is emitted.
+    function testRemoveRegisteredTaskRemovesTheTaskWhenTheRefundCannotBePaid() public {
         registerUst(diamondAddr, 2450);
-
-        uint64[] memory taskIndexes = new uint64[](1);
-        taskIndexes[0] = 0;
-
-        processCycleTransition(diamondAddr, taskIndexes);
+        processCycleTransition(diamondAddr, singleTask(0));
+        (uint64 index,,,) = ICoreViewFacet(diamondAddr).getCycleInfo();
+        assertGt(IRegistryViewFacet(diamondAddr).getCycleLockedFees(), 0);
 
         uint256 diamondBalance = wsupra.balanceOf(diamondAddr);
         vm.prank(diamondAddr);
         wsupra.transfer(address(0xdead), diamondBalance);
-        assertEq(wsupra.balanceOf(diamondAddr), 0);
+        uint256 aliceBefore = wsupra.balanceOf(alice);
 
-        vm.expectRevert(ICoreFacet.InsufficientBalanceForRefund.selector);
+        Vm.Log[] memory logs = removeAsVmSignerRecordingLogs(index, 0);
 
+        assertFalse(IRegistryViewFacet(diamondAddr).ifTaskExists(0));
+        assertEq(IRegistryViewFacet(diamondAddr).getCycleLockedFees(), 0);
+        assertEq(IRegistryViewFacet(diamondAddr).getTotalDepositedAutomationFees(), 0);
+        assertEq(IRegistryViewFacet(diamondAddr).getGasCommittedForNextCycle(), 0);
+        assertEq(wsupra.balanceOf(alice), aliceBefore);
+
+        bytes32 insufficient = IRegistryFacet.ErrorInsufficientBalanceToRefund.selector;
+        assertEq(countRegistryLogs(logs, insufficient, false, 1), 1, "the cycle fee refund is recorded as unpaid");
+        assertEq(countRegistryLogs(logs, insufficient, false, 0), 1, "the deposit refund is recorded as unpaid");
+        assertEq(countRegistryLogs(logs, ICoreFacet.TaskRemovedBySystem.selector, true, 0), 1);
+    }
+
+    /// @dev A CONFIG_UPDATE removal whose refund cannot be paid reports the amounts actually paid,
+    /// zero, in TaskRemovedByConfigUpdate, next to the error events.
+    function testConfigUpdateRemovalReportsAnUnpaidRefundAsZero() public {
+        registerUst(diamondAddr, 2450);
+        processCycleTransition(diamondAddr, singleTask(0));
+        (uint64 index,,,) = ICoreViewFacet(diamondAddr).getCycleInfo();
+        EvmGasConfigMock.mockTxGasLimitCap(vm, 50_000);
+
+        uint256 diamondBalance = wsupra.balanceOf(diamondAddr);
+        vm.prank(diamondAddr);
+        wsupra.transfer(address(0xdead), diamondBalance);
+
+        vm.expectEmit(true, true, true, true, diamondAddr);
+        emit ICoreFacet.TaskRemovedByConfigUpdate(
+            0, alice, LibCommon.TaskType.UST, 100_000, 4 gwei, 50_000,
+            EvmGasConfigMock.DEFAULT_MIN_GAS_PRICE, 0, 0, keccak256("txHash")
+        );
         vm.prank(LibUtils.VM_SIGNER);
-        ICoreFacet(diamondAddr).removeRegisteredTask(2, 0, LibCommon.TaskRemovalReason.ERROR, "Predicate failed");
+        ICoreFacet(diamondAddr).removeRegisteredTask(index, 0, LibCommon.TaskRemovalReason.CONFIG_UPDATE, "");
+        assertFalse(IRegistryViewFacet(diamondAddr).ifTaskExists(0));
+    }
+
+    /// @dev Locked totals that do not cover the task's deposit and cycle fee do not stop the
+    /// removal: each unlock emits its error event, the uncovered part is neither unlocked nor
+    /// paid, and the task is removed.
+    function testRemoveRegisteredTaskRemovesTheTaskWhenTheUnlockFails() public {
+        registerUst(diamondAddr, 2450);
+        processCycleTransition(diamondAddr, singleTask(0));
+        (uint64 index,,,) = ICoreViewFacet(diamondAddr).getCycleInfo();
+        uint256 lockedFees = IRegistryViewFacet(diamondAddr).getCycleLockedFees();
+        assertGt(lockedFees, 0);
+
+        // Locked totals one wei below what the task holds.
+        vm.store(diamondAddr, registryStateSlot(0), bytes32(lockedFees - 1));
+        uint256 deposited = IRegistryViewFacet(diamondAddr).getTotalDepositedAutomationFees();
+        vm.store(diamondAddr, registryStateSlot(1), bytes32(deposited - 1));
+        assertEq(IRegistryViewFacet(diamondAddr).getCycleLockedFees(), lockedFees - 1, "slot of cycleLockedFees");
+        assertEq(IRegistryViewFacet(diamondAddr).getTotalDepositedAutomationFees(), deposited - 1, "slot of the deposit total");
+        uint256 aliceBefore = wsupra.balanceOf(alice);
+
+        Vm.Log[] memory logs = removeAsVmSignerRecordingLogs(index, 0);
+
+        assertFalse(IRegistryViewFacet(diamondAddr).ifTaskExists(0));
+        assertEq(IRegistryViewFacet(diamondAddr).getCycleLockedFees(), lockedFees - 1);
+        assertEq(IRegistryViewFacet(diamondAddr).getTotalDepositedAutomationFees(), deposited - 1);
+        assertEq(wsupra.balanceOf(alice), aliceBefore);
+        assertEq(countRegistryLogs(logs, IRegistryFacet.ErrorUnlockTaskCycleFee.selector, true, 0), 1);
+        assertEq(countRegistryLogs(logs, IRegistryFacet.ErrorUnlockTaskDepositFee.selector, true, 0), 1);
+        assertEq(countRegistryLogs(logs, ICoreFacet.TaskRemovedBySystem.selector, true, 0), 1);
+    }
+
+    /// @dev An owner's stop keeps its revert when the locked totals do not cover the deposit.
+    function testStopTasksStillRevertsWhenTheUnlockFails() public {
+        registerUst(diamondAddr, 2450);
+        processCycleTransition(diamondAddr, singleTask(0));
+        uint256 deposited = IRegistryViewFacet(diamondAddr).getTotalDepositedAutomationFees();
+        vm.store(diamondAddr, registryStateSlot(1), bytes32(deposited - 1));
+
+        vm.expectRevert(IRegistryFacet.ErrorDepositRefund.selector);
+        vm.prank(alice);
+        IRegistryFacet(diamondAddr).stopTasks(singleTask(0));
+        assertTrue(IRegistryViewFacet(diamondAddr).ifTaskExists(0));
     }
 
     /// @notice Test to ensure that when automation is disabled mid-transition (FINISHED, some tasks
@@ -1238,7 +1390,7 @@ contract CoreFacetTest is BaseDiamondTest {
 
     /// @dev Proves transitionState.nextTaskIndexPosition/expectedTasksToBeProcessed don't survive
     /// stale into a normal STARTED cycle after a populated FINISHED->STARTED transition. Also
-    /// proves isTransitionInProgress()-consulting disableAutomation doesn't misbehave right after
+    /// proves hasTransitionProcessedTasks()-consulting disableAutomation doesn't misbehave right after
     /// — a stale ifTransitionStateExists would misroute tryMoveToSuspendedState into asserting
     /// cycleState==FINISHED, which would revert since the cycle is genuinely STARTED here.
     function testTransitionStateResetAfterFinishedToStartedTransition() public {

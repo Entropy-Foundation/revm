@@ -117,10 +117,7 @@ contract ConfigFacet is IConfigFacet, IFacetSelectors {
     function withdrawFees(uint256 _amount, address _recipient) external {
         LibDiamond.enforceIsContractOwner();
         AppStorage storage s = LibAppStorage.appStorage();
-        // FINISHED and SUSPENDED are the two states in which a cycle transition is pending.
-        if (s.cycleState == LibCommon.CycleState.FINISHED || s.cycleState == LibCommon.CycleState.SUSPENDED) {
-            revert CycleTransitionInProgress();
-        }
+        if (LibCommon.isCycleTransitionPending()) { revert CycleTransitionInProgress(); }
 
         if (_amount == 0) { revert InvalidAmount(); }
         LibUtils.validateAddress(_recipient);

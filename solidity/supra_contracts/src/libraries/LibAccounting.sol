@@ -79,6 +79,20 @@ library LibAccounting {
         CyclePricing pricing;
     }
 
+    /// @notice What {unlockDepositAndCycleFee} does when the locked totals do not cover the
+    /// deposit or the cycle fee it unlocks for a removed task.
+    /// @dev REVERT: the call reverts with ErrorDepositRefund or ErrorCycleFeeRefund, so the task
+    ///      is not removed. An owner's stopTasks and the registry owner's removeTasks apply it.
+    ///      EMIT_ERROR_EVENT: the unlock emits ErrorUnlockTaskDepositFee or
+    ///      ErrorUnlockTaskCycleFee, that part is neither unlocked nor paid back, and the task is
+    ///      removed. The VM signer's removeRegisteredTask applies it: a refund that cannot be
+    ///      unlocked or paid does not decide whether the task is removed
+    ///      (Entropy-Foundation/smr-moonshot#5584).
+    enum UnlockFailure {
+        REVERT,
+        EMIT_ERROR_EVENT
+    }
+
     // :::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::: PRIVATE FUNCTIONS ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
 
     /// @notice Refunds fee paid by the task for the cycle to the task owner.
@@ -574,8 +588,8 @@ library LibAccounting {
 
     /// @notice Helper function to unlock locked deposit and cycle fees when a task is stopped by its owner or removed by
     /// the VM signer. Calculates cycle fee and deposit fee that needs to be refunded. Tries to unlock the same from
-    /// corresponding counters and returns the refund amounts. Function reverts if unlocking fails. Note that this
-    /// function does not do actual refund, but only unlocking.
+    /// corresponding counters and returns the refund amounts. An unlock that fails reverts or emits its error event, as
+    /// `_onFailure` selects. Note that this function does not do actual refund, but only unlocking.
     /// @dev The amount unlocked from `cycleLockedFees` is the task's whole fee for the current cycle whatever the refund
     /// policy; only the share of it paid back to the owner depends on `_policy`.
     /// @param _policy PARTIAL: the owner gets half of the fee for the remaining cycle time and the whole deposit (half of
@@ -585,6 +599,11 @@ library LibAccounting {
     /// @param _context The current cycle's refund context, {currentRefundContext}: the remaining
     /// interval, the current time and the cycle's pricing. The pricing is unused for a PENDING
     /// task, which was not charged for the cycle.
+    /// @param _onFailure What an unlock the locked totals do not cover does; see {UnlockFailure}.
+    /// @return cycleFeeRefund The cycle fee to pay back, 0 if its unlock failed under
+    /// EMIT_ERROR_EVENT.
+    /// @return depositRefund The deposit to pay back, 0 if its unlock failed under
+    /// EMIT_ERROR_EVENT.
     function unlockDepositAndCycleFee(
         uint64 _taskIndex,
         LibCommon.TaskState _taskState,
@@ -592,14 +611,13 @@ library LibAccounting {
         uint128 _maxGasAmount,
         uint128 _depositFee,
         LibCommon.RefundPolicy _policy,
-        RefundContext memory _context
-    )  internal returns (uint128, uint128) {
+        RefundContext memory _context,
+        UnlockFailure _onFailure
+    )  internal returns (uint128 cycleFeeRefund, uint128 depositRefund) {
         AppStorage storage s = LibAppStorage.appStorage();
         RegistryState storage registryState = LibAppStorage.registryState();
 
         uint128 cycleLockedFeeForTask;
-        uint128 cycleFeeRefund;
-        uint128 depositRefund;
         // The residual-time fee never exceeds the fee charged for the cycle, since the residual
         // window is a suffix of the charged one, so the InvalidCycleRefundFee invariant below holds
         // for FULL_REFUND_FACTOR as well.
@@ -654,17 +672,50 @@ library LibAccounting {
             depositRefund = _depositFee / refundDivisor;
         }
 
-        bool result = safeUnlockLockedDeposit(_taskIndex, _depositFee);
-        if (!result) { revert IRegistryFacet.ErrorDepositRefund(); }
-
+        // The residual-time fee is a share of the charged fee by construction, so this holds for
+        // every input and is not a refund that cannot be made: it reverts under either policy.
         if (cycleLockedFeeForTask < cycleFeeRefund) { revert IRegistryFacet.InvalidCycleRefundFee(); }
 
-        (bool hasLockedFee, uint256 remainingCycleLockedFees ) = safeUnlockLockedCycleFee(registryState.cycleLockedFees, cycleLockedFeeForTask, _taskIndex);
-        if (!hasLockedFee) { revert IRegistryFacet.ErrorCycleFeeRefund(); }
+        bool tolerateFailure = _onFailure == UnlockFailure.EMIT_ERROR_EVENT;
 
-        registryState.cycleLockedFees = remainingCycleLockedFees;
+        // safeUnlockLockedDeposit emits ErrorUnlockTaskDepositFee when the total deposited does
+        // not cover the deposit; nothing is unlocked and, when tolerated, nothing is paid back.
+        if (!safeUnlockLockedDeposit(_taskIndex, _depositFee)) {
+            if (!tolerateFailure) { revert IRegistryFacet.ErrorDepositRefund(); }
+            depositRefund = 0;
+        }
+
+        // safeUnlockLockedCycleFee emits ErrorUnlockTaskCycleFee when the cycle's locked fees do
+        // not cover the task's fee; they are left unchanged and, when tolerated, no fee is paid
+        // back.
+        (bool hasLockedFee, uint256 remainingCycleLockedFees ) = safeUnlockLockedCycleFee(registryState.cycleLockedFees, cycleLockedFeeForTask, _taskIndex);
+        if (hasLockedFee) {
+            registryState.cycleLockedFees = remainingCycleLockedFees;
+        } else {
+            if (!tolerateFailure) { revert IRegistryFacet.ErrorCycleFeeRefund(); }
+            cycleFeeRefund = 0;
+        }
 
         return (cycleFeeRefund, depositRefund);
+    }
+
+    /// @notice Pays `_amount` to `_taskOwner` if the registry's balance covers it.
+    /// @dev The tolerant counterpart of {refund}, for a removal that the refund must not stop
+    ///      (the VM signer's removeRegisteredTask, Entropy-Foundation/smr-moonshot#5584). A
+    ///      balance that does not cover the amount emits ErrorInsufficientBalanceToRefund
+    ///      ({safeRefund}), and the amount is not paid.
+    /// @param _refundType DEPOSIT_CYCLE_FEE for a deposit, CYCLE_FEE for a cycle fee; carried in
+    ///      the error event.
+    /// @return paid `_amount` if it was paid, 0 otherwise (and for a zero `_amount`, for which no
+    ///      transfer is made).
+    function safeRefundOrZero(
+        uint64 _taskIndex,
+        address _taskOwner,
+        uint128 _amount,
+        uint8 _refundType
+    ) internal returns (uint128 paid) {
+        if (_amount == 0) { return 0; }
+        return safeRefund(_taskIndex, _taskOwner, _amount, _refundType) ? _amount : 0;
     }
 
     /// @notice Unlocks the deposit paid by the task from the total automation fees deposited.

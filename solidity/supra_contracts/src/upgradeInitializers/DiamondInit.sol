@@ -45,7 +45,12 @@ import { Initializable } from "@openzeppelin/contracts/proxy/utils/Initializable
 /// - Establishes initial automation cycle state, index, and timestamp.
 ///
 /// Later versions of DiamondInit re-initializing the state must use `reinitializer(N)` function tag
-/// to have a successful outcome.
+/// to have a successful outcome. They run as the `_init` of DiamondCutFacet.diamondCut. An
+/// ordinary upgrade's initialiser runs while the cycle is READY or STARTED. One that runs while a
+/// cycle transition is pending (FINISHED or SUSPENDED) is a repair: it must keep the layout and
+/// meaning of the transition state (the expected tasks still to be processed and the next position
+/// in them) and of the stored tasks, or migrate them, because the remaining processTasks batches
+/// were derived before it ran (Entropy-Foundation/smr-moonshot#5584).
 contract DiamondInit is Initializable {
 
     /// @dev Default task-registration input size caps, in bytes. The payload and predicate caps
