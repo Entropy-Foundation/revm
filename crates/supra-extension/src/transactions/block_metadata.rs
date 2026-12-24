@@ -3,17 +3,16 @@
 
 use crate::blockPrologueCall;
 use crate::errors::SupraExtensionError;
-use crate::transactions::fixed_price_effective_tip;
+use crate::transactions::{fixed_price_effective_tip, vm_signer_tx_env};
 use crate::value_or_error;
 use alloy::primitives::{Address, Bytes, ChainId, B256, U256};
 use alloy_consensus::transaction::Transaction;
 use alloy_eips::eip2718::Typed2718;
 use alloy_sol_types::SolCall;
 use context::transaction::{AccessList, SignedAuthorization};
-use context::TransactionType;
+use context::{TransactionType, TxEnv};
 use primitives::eip7825::TX_GAS_LIMIT_CAP;
 use primitives::hardfork::SpecId;
-use primitives::supra_constants::VM_SIGNER;
 use primitives::TxKind;
 
 /// Gas limit of every block-metadata transaction, [`Transaction::gas_limit`] of [`BlockMetadata`]: EIP-7825's
@@ -47,31 +46,30 @@ pub const DEFAULT_BLOCK_METADATA_GAS_LIMIT: u64 = TX_GAS_LIMIT_CAP;
 /// every spec its on-chain spec codes admit is on this list.
 pub const BLOCK_PROLOGUE_GAS_MEASURED_SPECS: &[SpecId] = &[SpecId::PRAGUE, SpecId::OSAKA];
 
+/// Call data of every block-metadata transaction: that of `BlockMeta.blockPrologue()`, which takes
+/// no arguments, so it is the function's selector.
+static BLOCK_PROLOGUE_CALL_DATA: Bytes = Bytes::from_static(&blockPrologueCall::SELECTOR);
+
 /// EVM system transaction generated based on the block sent for execution.
 /// Will trigger `BlockMeta::block_prologue` supra-evm SC API execution to meet
 /// other `supra-evm` SC checks requiring per-block execution.
+///
+/// It carries only what differs between blocks. Its sender is always
+/// [`VM_SIGNER`](primitives::supra_constants::VM_SIGNER) and its call data always that of
+/// `blockPrologue()`. The block's timestamp is not a field: `block_hash` identifies the block, and
+/// the `TIMESTAMP` opcode returns the timestamp of the block environment.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub struct BlockMetadata {
-    /// ID of the chain in scope of which block is being executed
-    #[cfg_attr(feature = "serde", serde(with = "alloy_serde::quantity"))]
-    chain_id: ChainId,
-    /// Sender of the transaction. By default, will be agreed @evm_vm_signer
-    sender: Address,
     /// A height of the block based on which this transaction is created
     #[cfg_attr(feature = "serde", serde(with = "alloy_serde::quantity"))]
     height: u64,
     /// Hash of the block being executed
     block_hash: B256,
-    /// Block creation timestamp in seconds
-    timestamp: U256,
     /// The 160-bit address of the message call’s recipient
     #[cfg_attr(feature = "serde", serde(default))]
     to: Address,
-    /// An unlimited size byte array specifying the
-    /// input data of the message call.
-    input: Bytes,
     /// Gas limit of the block, the value the `GASLIMIT` opcode returns while the block executes.
     #[cfg_attr(feature = "serde", serde(with = "alloy_serde::quantity"))]
     block_gas_limit: u64,
@@ -83,24 +81,11 @@ pub struct BlockMetadata {
 
 /// Read access to the fields of the transaction.
 impl BlockMetadata {
-    /// Id of the EVM chain the transaction was built for. [`Transaction::chain_id`] reports it as
-    /// `Some`.
-    #[inline]
-    pub const fn evm_chain_id(&self) -> ChainId {
-        self.chain_id
-    }
-
     /// Address the transaction calls. [`Transaction::kind`] reports it as [`TxKind::Call`], and
     /// [`Transaction::to`] as `Some`.
     #[inline]
     pub const fn target(&self) -> Address {
         self.to
-    }
-
-    /// Sender of the transaction, [`VM_SIGNER`] for a transaction built by [`BlockMetadataBuilder`].
-    #[inline]
-    pub const fn sender(&self) -> Address {
-        self.sender
     }
 
     /// Height of the block the transaction was built for. [`Transaction::nonce`] reports the same
@@ -116,12 +101,6 @@ impl BlockMetadata {
         self.block_hash
     }
 
-    /// Creation timestamp of the block the transaction was built for, in seconds.
-    #[inline]
-    pub const fn timestamp(&self) -> U256 {
-        self.timestamp
-    }
-
     /// Gas limit of the block, the value the `GASLIMIT` opcode returns while the block executes.
     #[inline]
     pub const fn block_gas_limit(&self) -> u64 {
@@ -134,12 +113,27 @@ impl BlockMetadata {
     pub const fn base_fee_per_gas(&self) -> u64 {
         self.base_fee_per_gas
     }
+
+    /// The environment the EVM executes the transaction in on the chain `chain_id`, sent by
+    /// [`VM_SIGNER`](primitives::supra_constants::VM_SIGNER). `tx_hash` is the hash the node gives
+    /// the transaction.
+    ///
+    /// The transaction does not carry a chain id ([`Transaction::chain_id`] is `None`), so the
+    /// executor supplies its own. revm's transaction validation refuses an EIP-2930 transaction
+    /// without one while `Cfg::tx_chain_id_check` is on, so an executor that builds the [`TxEnv`]
+    /// by other means sets `TxEnv::chain_id` before it runs the transaction.
+    /// `Handler::run_system_call` skips that validation.
+    pub fn tx_env(&self, chain_id: ChainId, tx_hash: B256) -> TxEnv {
+        vm_signer_tx_env(self, chain_id, tx_hash)
+    }
 }
 
 impl Transaction for BlockMetadata {
+    /// `None`: the transaction does not carry a chain id. The executor supplies its own; see
+    /// [`Self::tx_env`].
     #[inline]
     fn chain_id(&self) -> Option<ChainId> {
-        Some(self.chain_id)
+        None
     }
 
     #[inline]
@@ -216,9 +210,10 @@ impl Transaction for BlockMetadata {
         U256::from(0)
     }
 
+    /// The call data of `BlockMeta.blockPrologue()` for every block-metadata transaction.
     #[inline]
     fn input(&self) -> &Bytes {
-        &self.input
+        &BLOCK_PROLOGUE_CALL_DATA
     }
 
     #[inline]
@@ -250,8 +245,6 @@ pub struct BlockMetadataBuilder {
     to: Address,
     height: Option<u64>,
     block_hash: Option<B256>,
-    timestamp: Option<U256>,
-    chain_id: Option<ChainId>,
     block_gas_limit: Option<u64>,
     base_fee_per_gas: Option<u64>,
 }
@@ -263,8 +256,6 @@ impl BlockMetadataBuilder {
             to,
             height: None,
             block_hash: None,
-            timestamp: None,
-            chain_id: None,
             block_gas_limit: None,
             base_fee_per_gas: None,
         }
@@ -284,15 +275,6 @@ impl BlockMetadataBuilder {
         self.block_hash = Some(block_hash);
         self
     }
-    pub const fn chain_id(mut self, chain_id: u64) -> Self {
-        self.chain_id = Some(chain_id);
-        self
-    }
-
-    pub const fn timestamp(mut self, timestamp: U256) -> Self {
-        self.timestamp = Some(timestamp);
-        self
-    }
 
     pub const fn block_gas_limit(mut self, block_gas_limit: u64) -> Self {
         self.block_gas_limit = Some(block_gas_limit);
@@ -309,35 +291,23 @@ impl BlockMetadataBuilder {
             to,
             height,
             block_hash,
-            timestamp,
-            chain_id,
             block_gas_limit,
             base_fee_per_gas,
         } = self;
         let height = value_or_error!(BlockMetadataBuilder, "height", height);
         let block_hash = value_or_error!(BlockMetadataBuilder, "block_hash", block_hash);
-        let timestamp = value_or_error!(BlockMetadataBuilder, "timestamp", timestamp);
-        let chain_id = value_or_error!(BlockMetadataBuilder, "chain_id", chain_id);
         let block_gas_limit =
             value_or_error!(BlockMetadataBuilder, "block_gas_limit", block_gas_limit);
         let base_fee_per_gas =
             value_or_error!(BlockMetadataBuilder, "base_fee_per_gas", base_fee_per_gas);
 
         Ok(BlockMetadata {
-            chain_id,
-            sender: VM_SIGNER,
             height,
             block_hash,
-            timestamp,
             to,
-            input: Self::get_block_prologue(),
             block_gas_limit,
             base_fee_per_gas,
         })
-    }
-
-    fn get_block_prologue() -> Bytes {
-        Bytes::from(blockPrologueCall.abi_encode())
     }
 }
 
@@ -355,7 +325,7 @@ mod tests {
     const HEIGHT: u64 = 42;
     const BLOCK_HASH: B256 =
         b256!("abababababababababababababababababababababababababababababababab");
-    const TIMESTAMP: u64 = 1_700_000_000;
+    const TX_HASH: B256 = b256!("cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd");
     const BLOCK_GAS_LIMIT: u64 = 500_000_000;
     const BASE_FEE_PER_GAS: u64 = 100_000_000_000;
 
@@ -363,8 +333,6 @@ mod tests {
         BlockMetadataBuilder::new(REGISTRY)
             .height(HEIGHT)
             .block_hash(BLOCK_HASH)
-            .timestamp(U256::from(TIMESTAMP))
-            .chain_id(CHAIN_ID)
             .block_gas_limit(BLOCK_GAS_LIMIT)
             .base_fee_per_gas(BASE_FEE_PER_GAS)
     }
@@ -375,11 +343,8 @@ mod tests {
     fn build_sets_all_fields_correctly() {
         let meta = full_builder().build().unwrap();
 
-        assert_eq!(meta.sender(), VM_SIGNER);
-        assert_eq!(meta.evm_chain_id(), CHAIN_ID);
         assert_eq!(meta.height(), HEIGHT);
         assert_eq!(meta.block_hash(), BLOCK_HASH);
-        assert_eq!(meta.timestamp(), U256::from(TIMESTAMP));
         assert_eq!(meta.target(), REGISTRY);
         assert_eq!(meta.gas_limit(), DEFAULT_BLOCK_METADATA_GAS_LIMIT);
         assert_eq!(meta.block_gas_limit(), BLOCK_GAS_LIMIT);
@@ -392,12 +357,10 @@ mod tests {
     }
 
     #[test]
-    fn build_input_matches_block_prologue_abi_encoding() {
-        use crate::blockPrologueCall;
-        use alloy_sol_types::SolCall;
+    fn input_matches_block_prologue_abi_encoding() {
         let meta = full_builder().build().unwrap();
         assert_eq!(
-            meta.input.as_ref(),
+            meta.input().as_ref(),
             blockPrologueCall.abi_encode().as_slice()
         );
     }
@@ -406,67 +369,29 @@ mod tests {
 
     #[test]
     fn build_missing_mandatory_field_returns_error() {
-        let err = BlockMetadataBuilder::new(REGISTRY)
-            .block_hash(BLOCK_HASH)
-            .timestamp(U256::from(TIMESTAMP))
-            .chain_id(CHAIN_ID)
-            .build()
-            .unwrap_err();
-        assert!(matches!(err, SupraExtensionError::MissingBuilderValue(_, ref f) if f == "height"));
-
-        let err = BlockMetadataBuilder::new(REGISTRY)
-            .height(HEIGHT)
-            .timestamp(U256::from(TIMESTAMP))
-            .chain_id(CHAIN_ID)
-            .build()
-            .unwrap_err();
-        assert!(
-            matches!(err, SupraExtensionError::MissingBuilderValue(_, ref f) if f == "block_hash")
-        );
-
-        let err = BlockMetadataBuilder::new(REGISTRY)
-            .height(HEIGHT)
-            .block_hash(BLOCK_HASH)
-            .chain_id(CHAIN_ID)
-            .build()
-            .unwrap_err();
-        assert!(
-            matches!(err, SupraExtensionError::MissingBuilderValue(_, ref f) if f == "timestamp")
-        );
-
-        let err = BlockMetadataBuilder::new(REGISTRY)
-            .height(HEIGHT)
-            .block_hash(BLOCK_HASH)
-            .timestamp(U256::from(TIMESTAMP))
-            .build()
-            .unwrap_err();
-        assert!(
-            matches!(err, SupraExtensionError::MissingBuilderValue(_, ref f) if f == "chain_id")
-        );
-
-        let err = BlockMetadataBuilder::new(REGISTRY)
-            .height(HEIGHT)
-            .block_hash(BLOCK_HASH)
-            .timestamp(U256::from(TIMESTAMP))
-            .chain_id(CHAIN_ID)
-            .base_fee_per_gas(BASE_FEE_PER_GAS)
-            .build()
-            .unwrap_err();
-        assert!(
-            matches!(err, SupraExtensionError::MissingBuilderValue(_, ref f) if f == "block_gas_limit")
-        );
-
-        let err = BlockMetadataBuilder::new(REGISTRY)
-            .height(HEIGHT)
-            .block_hash(BLOCK_HASH)
-            .timestamp(U256::from(TIMESTAMP))
-            .chain_id(CHAIN_ID)
-            .block_gas_limit(BLOCK_GAS_LIMIT)
-            .build()
-            .unwrap_err();
-        assert!(
-            matches!(err, SupraExtensionError::MissingBuilderValue(_, ref f) if f == "base_fee_per_gas")
-        );
+        let without = |field: &str| {
+            let mut builder = full_builder();
+            match field {
+                "height" => builder.height = None,
+                "block_hash" => builder.block_hash = None,
+                "block_gas_limit" => builder.block_gas_limit = None,
+                "base_fee_per_gas" => builder.base_fee_per_gas = None,
+                other => panic!("no mandatory field {other}"),
+            }
+            builder.build()
+        };
+        for field in [
+            "height",
+            "block_hash",
+            "block_gas_limit",
+            "base_fee_per_gas",
+        ] {
+            let err = without(field).unwrap_err();
+            assert!(
+                matches!(err, SupraExtensionError::MissingBuilderValue(_, ref f) if f == field),
+                "{field}: {err:?}"
+            );
+        }
     }
 
     /// Fixes the serde forms of a fully populated [`BlockMetadata`]. smr-moonshot hashes the
@@ -474,9 +399,9 @@ mod tests {
     /// so this test fixes two other serde forms:
     /// - JSON, a human-readable form, which fixes the field names and order and the hex forms of the
     ///   numeric fields;
-    /// - bincode, a non-human-readable form as BCS is. `alloy_serde::quantity` and `U256` serialize
-    ///   differently for the two kinds of serializer, and `alloy_serde` leaves its non-human-readable
-    ///   form unspecified.
+    /// - bincode, a non-human-readable form as BCS is. `alloy_serde::quantity` serializes differently
+    ///   for the two kinds of serializer, and `alloy_serde` leaves its non-human-readable form
+    ///   unspecified.
     ///
     /// The test fails when a dependency upgrade (the revm 43 sync, smr-moonshot#4046, or a later
     /// one) changes either form, and with it possibly the bytes the transaction's hash covers.
@@ -486,13 +411,9 @@ mod tests {
         let meta = full_builder().build().unwrap();
 
         let json = concat!(
-            r#"{"chainId":"0x6","#,
-            r#""sender":"0x0000000000000000000000000000000053555000","#,
-            r#""height":"0x2a","#,
+            r#"{"height":"0x2a","#,
             r#""blockHash":"0xabababababababababababababababababababababababababababababababab","#,
-            r#""timestamp":"0x6553f100","#,
             r#""to":"0x1111111111111111111111111111111111111111","#,
-            r#""input":"0x7ded091b","#,
             r#""blockGasLimit":"0x1dcd6500","#,
             r#""baseFeePerGas":"0x174876e800"}"#,
         );
@@ -502,13 +423,9 @@ mod tests {
         let config = bincode::config::standard();
         let binary = bincode::serde::encode_to_vec(&meta, config).unwrap();
         let expected_binary = concat!(
-            "080000000000000006",
-            "140000000000000000000000000000000053555000",
             "08000000000000002a",
             "20abababababababababababababababababababababababababababababababab",
-            "20000000000000000000000000000000000000000000000000000000006553f100",
             "141111111111111111111111111111111111111111",
-            "047ded091b",
             "08000000001dcd6500",
             "08000000174876e800",
         );
@@ -524,7 +441,7 @@ mod tests {
     fn transaction_trait_field_accessors() {
         let meta = full_builder().build().unwrap();
 
-        assert_eq!(meta.chain_id(), Some(CHAIN_ID));
+        assert_eq!(meta.chain_id(), None);
         assert_eq!(meta.nonce(), HEIGHT); // nonce == height
         assert_eq!(meta.gas_limit(), DEFAULT_BLOCK_METADATA_GAS_LIMIT);
         assert_eq!(meta.gas_price(), Some(0));
@@ -544,28 +461,31 @@ mod tests {
         assert_eq!(meta.access_list(), None);
         assert_eq!(meta.blob_versioned_hashes(), None);
         assert_eq!(meta.authorization_list(), None);
-
-        assert_eq!(meta.input(), &meta.input);
         assert_eq!(meta.ty(), TransactionType::Eip2930 as u8);
     }
 
-    // ── Builder: values that do not set the sender or the calldata ────────────
+    // ── Execution environment ─────────────────────────────────────────────────
 
+    /// The environment is a gasless call of `blockPrologue()` on the target by the VM signer, on
+    /// the chain the executor names.
     #[test]
-    fn build_from_zero_values_keeps_sender_and_calldata() {
-        let meta = BlockMetadataBuilder::new(Address::ZERO)
-            .height(0)
-            .block_hash(B256::ZERO)
-            .timestamp(U256::ZERO)
-            .chain_id(0)
-            .block_gas_limit(0)
-            .base_fee_per_gas(0)
-            .build()
-            .unwrap();
-        assert_eq!(meta.sender(), VM_SIGNER);
-        assert_eq!(
-            meta.input().as_ref(),
-            crate::blockPrologueCall.abi_encode().as_slice()
-        );
+    fn tx_env_calls_block_prologue_from_the_vm_signer() {
+        let env = full_builder().build().unwrap().tx_env(CHAIN_ID, TX_HASH);
+
+        let expected = TxEnv {
+            tx_type: TransactionType::Eip2930 as u8,
+            caller: VM_SIGNER,
+            gas_limit: DEFAULT_BLOCK_METADATA_GAS_LIMIT,
+            gas_price: 0,
+            kind: TxKind::Call(REGISTRY),
+            value: U256::ZERO,
+            data: Bytes::from(blockPrologueCall.abi_encode()),
+            nonce: HEIGHT,
+            chain_id: Some(CHAIN_ID),
+            gas_priority_fee: None,
+            tx_hash: TX_HASH,
+            ..Default::default()
+        };
+        assert_eq!(env, expected);
     }
 }
