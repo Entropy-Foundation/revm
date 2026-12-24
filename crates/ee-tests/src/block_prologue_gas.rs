@@ -25,7 +25,6 @@
 //! A change to the gas costs of the instructions `blockPrologue()` runs that the reserves do not
 //! cover fails them. Run with `--nocapture` to print the measured gas.
 
-use alloy_consensus::Transaction;
 use alloy_sol_types::{sol, SolCall, SolEvent};
 use revm::{
     bytecode::Bytecode,
@@ -403,25 +402,15 @@ impl Chain {
         let transaction = BlockMetadataBuilder::new(self.block_meta)
             .height(1)
             .block_hash(Default::default())
-            .timestamp(U256::from(TIMESTAMP))
-            .chain_id(1)
             .block_gas_limit(u64::MAX)
             .base_fee_per_gas(0)
             .build()
             .expect("every builder field is set");
-        // The fields `TxEnv::from_recovered_tx` takes from a block-metadata transaction in
-        // smr-moonshot's `supra_evm`.
-        let tx = TxEnv {
-            caller: transaction.sender(),
-            gas_limit: transaction.gas_limit(),
-            kind: transaction.kind(),
-            data: transaction.input().clone(),
-            nonce: transaction.nonce(),
-            chain_id: transaction.chain_id(),
-            ..Default::default()
-        };
+        let chain_id = self.evm.ctx.cfg.chain_id;
         self.evm.ctx.cfg.execution_mode = ExecutionMode::System;
-        self.evm.ctx.set_tx(tx);
+        self.evm
+            .ctx
+            .set_tx(transaction.tx_env(chain_id, Default::default()));
         self.evm.inspector.entries.clear();
         self.evm.inspector.prologue_spent = None;
         let mut handler = MainnetHandler::<TestEvm, TestError, EthFrame<EthInterpreter>>::default();

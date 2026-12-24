@@ -1,7 +1,7 @@
 //! Automation registry transaction record definition to assist automation bookkeeping.
 
 use crate::errors::SupraExtensionError;
-use crate::transactions::fixed_price_effective_tip;
+use crate::transactions::{fixed_price_effective_tip, vm_signer_tx_env};
 use crate::{processTasksCall, removeRegisteredTaskCall, value_or_error};
 use alloy::eips::eip2930::AccessList;
 use alloy::primitives::{Address, Bytes, ChainId, TxKind, B256, U256};
@@ -10,23 +10,19 @@ use alloy_consensus::transaction::Transaction;
 use alloy_eips::eip2718::Typed2718;
 use alloy_sol_types::SolCall;
 use context::transaction::SignedAuthorization;
-use context::TransactionType;
+use context::{TransactionType, TxEnv};
 use enum_kinds::EnumKind;
-use primitives::supra_constants::VM_SIGNER;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 /// Transaction representing automation transaction record which will trigger automation task processing
 /// during cycle transitions assisting automation bookkeeping flow.
+///
+/// Its sender is always [`VM_SIGNER`](primitives::supra_constants::VM_SIGNER), so it is not a field.
 pub struct AutomationRegistryRecord {
-    /// Address of the transaction sender. By default, it will be [`VM_SIGNER`] reserved addressed by supra.
-    sender: Address,
     /// Height of the block in scope of which this transaction is being executed.
     block_height: u64,
-    /// Chain id.
-    #[cfg_attr(feature = "serde", serde(with = "alloy_serde::quantity"))]
-    chain_id: ChainId,
     /// Index of the automation record being executed in scope of the block.
     #[cfg_attr(feature = "serde", serde(with = "alloy_serde::quantity"))]
     nonce: u64,
@@ -52,13 +48,6 @@ pub struct AutomationRegistryRecord {
 }
 
 impl AutomationRegistryRecord {
-    /// Id of the EVM chain the transaction was built for. [`Transaction::chain_id`] reports it as
-    /// `Some`.
-    #[inline]
-    pub const fn evm_chain_id(&self) -> ChainId {
-        self.chain_id
-    }
-
     /// Address the transaction calls. [`Transaction::kind`] reports it as [`TxKind::Call`], and
     /// [`Transaction::to`] as `Some`.
     #[inline]
@@ -66,16 +55,23 @@ impl AutomationRegistryRecord {
         self.to
     }
 
-    /// Sender of the transaction, [`VM_SIGNER`] for a record built by [`AutomationRecordBuilder`].
-    #[inline]
-    pub const fn sender(&self) -> Address {
-        self.sender
-    }
-
     /// Height of the block the record was built for.
     #[inline]
     pub const fn block_height(&self) -> u64 {
         self.block_height
+    }
+
+    /// The environment the EVM executes the transaction in on the chain `chain_id`, sent by
+    /// [`VM_SIGNER`](primitives::supra_constants::VM_SIGNER). `tx_hash` is the hash the node gives
+    /// the transaction.
+    ///
+    /// The transaction does not carry a chain id ([`Transaction::chain_id`] is `None`), so the
+    /// executor supplies its own. revm's transaction validation refuses an EIP-2930 transaction
+    /// without one while `Cfg::tx_chain_id_check` is on, so an executor that builds the [`TxEnv`]
+    /// by other means sets `TxEnv::chain_id` before it runs the transaction.
+    /// `Handler::run_system_call` skips that validation.
+    pub fn tx_env(&self, chain_id: ChainId, tx_hash: B256) -> TxEnv {
+        vm_signer_tx_env(self, chain_id, tx_hash)
     }
 
     /// Attempts to convert input bytes of [`AutomationRegistryRecord`] to [`AutomationRecordAction`]
@@ -122,9 +118,11 @@ impl AutomationRegistryRecord {
 }
 
 impl Transaction for AutomationRegistryRecord {
+    /// `None`: the transaction does not carry a chain id. The executor supplies its own; see
+    /// [`Self::tx_env`].
     #[inline]
     fn chain_id(&self) -> Option<ChainId> {
-        Some(self.chain_id)
+        None
     }
 
     #[inline]
@@ -388,7 +386,6 @@ impl AutomationRecordAction {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AutomationRecordBuilder {
     to: Address,
-    chain_id: Option<ChainId>,
     block_height: Option<u64>,
     nonce: Option<u64>,
     gas_limit: Option<u64>,
@@ -401,7 +398,6 @@ impl AutomationRecordBuilder {
     pub const fn new(to: Address) -> Self {
         Self {
             to,
-            chain_id: None,
             block_height: None,
             nonce: None,
             gas_limit: None,
@@ -444,11 +440,6 @@ impl AutomationRecordBuilder {
         self
     }
 
-    pub const fn with_chain_id(mut self, chain_id: ChainId) -> Self {
-        self.chain_id = Some(chain_id);
-        self
-    }
-
     /// Returns the action set on this builder so far, if any.
     pub const fn action(&self) -> &Option<AutomationRecordAction> {
         &self.action
@@ -457,7 +448,6 @@ impl AutomationRecordBuilder {
     pub fn build(self) -> Result<AutomationRegistryRecord, SupraExtensionError> {
         let Self {
             to,
-            chain_id,
             block_height,
             nonce,
             gas_limit,
@@ -466,13 +456,10 @@ impl AutomationRecordBuilder {
         let block_height = value_or_error!(AutomationRecordBuilder, "block_height", block_height);
         let nonce = value_or_error!(AutomationRecordBuilder, "nonce", nonce);
         let gas_limit = value_or_error!(AutomationRecordBuilder, "gas_limit", gas_limit);
-        let chain_id = value_or_error!(AutomationRecordBuilder, "chain_id", chain_id);
         let action = value_or_error!(AutomationRecordBuilder, "action", action);
         let input = action.into_bytes();
 
         Ok(AutomationRegistryRecord {
-            sender: VM_SIGNER,
-            chain_id,
             block_height,
             nonce,
             gas_limit,
@@ -559,9 +546,7 @@ mod tests {
     /// tests below need.
     fn record_with_input(input: Bytes) -> AutomationRegistryRecord {
         AutomationRegistryRecord {
-            sender: VM_SIGNER,
             block_height: BLOCK_HEIGHT,
-            chain_id: CHAIN_ID,
             nonce: NONCE,
             gas_limit: GAS_LIMIT,
             to: REGISTRY_ADDR,
@@ -571,7 +556,6 @@ mod tests {
 
     fn base_builder() -> AutomationRecordBuilder {
         AutomationRecordBuilder::new(REGISTRY_ADDR)
-            .with_chain_id(CHAIN_ID)
             .with_block_height(BLOCK_HEIGHT)
             .with_nonce(NONCE)
             .with_gas_limit(GAS_LIMIT)
@@ -586,8 +570,6 @@ mod tests {
             .build()
             .unwrap();
 
-        assert_eq!(record.sender(), VM_SIGNER);
-        assert_eq!(record.evm_chain_id(), CHAIN_ID);
         assert_eq!(record.block_height(), BLOCK_HEIGHT);
         assert_eq!(record.nonce, NONCE);
         assert_eq!(record.gas_limit, GAS_LIMIT);
@@ -607,8 +589,6 @@ mod tests {
             .build()
             .unwrap();
 
-        assert_eq!(record.sender(), VM_SIGNER);
-        assert_eq!(record.evm_chain_id(), CHAIN_ID);
         assert_eq!(record.block_height(), BLOCK_HEIGHT);
         assert_eq!(record.nonce, NONCE);
         assert_eq!(record.gas_limit, GAS_LIMIT);
@@ -630,7 +610,6 @@ mod tests {
     #[test]
     fn build_missing_block_height_returns_error() {
         let err = AutomationRecordBuilder::new(REGISTRY_ADDR)
-            .with_chain_id(CHAIN_ID)
             .with_nonce(NONCE)
             .with_gas_limit(GAS_LIMIT)
             .process_task_indexes(CYCLE_INDEX, vec![1])
@@ -644,7 +623,6 @@ mod tests {
     #[test]
     fn build_missing_nonce_returns_error() {
         let err = AutomationRecordBuilder::new(REGISTRY_ADDR)
-            .with_chain_id(CHAIN_ID)
             .with_block_height(BLOCK_HEIGHT)
             .with_gas_limit(GAS_LIMIT)
             .process_task_indexes(CYCLE_INDEX, vec![1])
@@ -656,7 +634,6 @@ mod tests {
     #[test]
     fn build_missing_gas_limit_returns_error() {
         let err = AutomationRecordBuilder::new(REGISTRY_ADDR)
-            .with_chain_id(CHAIN_ID)
             .with_block_height(BLOCK_HEIGHT)
             .with_nonce(NONCE)
             .process_task_indexes(CYCLE_INDEX, vec![1])
@@ -668,29 +645,83 @@ mod tests {
     }
 
     #[test]
-    fn build_missing_chain_id_returns_error() {
-        let err = AutomationRecordBuilder::new(REGISTRY_ADDR)
-            .with_block_height(BLOCK_HEIGHT)
-            .with_nonce(NONCE)
-            .with_gas_limit(GAS_LIMIT)
-            .process_task_indexes(CYCLE_INDEX, vec![1])
-            .build()
-            .unwrap_err();
-        assert!(
-            matches!(err, SupraExtensionError::MissingBuilderValue(_, ref f) if f == "chain_id")
-        );
-    }
-
-    #[test]
     fn build_missing_action_returns_error() {
         let err = AutomationRecordBuilder::new(REGISTRY_ADDR)
-            .with_chain_id(CHAIN_ID)
             .with_block_height(BLOCK_HEIGHT)
             .with_nonce(NONCE)
             .with_gas_limit(GAS_LIMIT)
             .build()
             .unwrap_err();
         assert!(matches!(err, SupraExtensionError::MissingBuilderValue(_, ref f) if f == "action"));
+    }
+
+    // ── Serde forms ───────────────────────────────────────────────────────────
+
+    /// Fixes the serde forms of an [`AutomationRegistryRecord`], over which the node hashes it: the
+    /// kept fields, in order, and no others. JSON fixes the names and the hex forms, and bincode
+    /// the form of a serializer that is not human-readable, as BCS is.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serde_forms_are_fixed() {
+        let record = record_with_input(Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]));
+
+        let json = concat!(
+            r#"{"blockHeight":100,"#,
+            r#""nonce":"0x3","#,
+            r#""gas":"0x7a120","#,
+            r#""to":"0x0000000000000000000000000000000000001234","#,
+            r#""input":"0xdeadbeef"}"#,
+        );
+        assert_eq!(serde_json::to_string(&record).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<AutomationRegistryRecord>(json).unwrap(),
+            record
+        );
+
+        let config = bincode::config::standard();
+        let binary = bincode::serde::encode_to_vec(&record, config).unwrap();
+        let expected_binary = concat!(
+            "64",
+            "080000000000000003",
+            "08000000000007a120",
+            "140000000000000000000000000000000000001234",
+            "04deadbeef",
+        );
+        assert_eq!(alloy::hex::encode(&binary), expected_binary);
+        let (decoded, _) =
+            bincode::serde::decode_from_slice::<AutomationRegistryRecord, _>(&binary, config)
+                .unwrap();
+        assert_eq!(decoded, record);
+    }
+
+    // ── Execution environment ─────────────────────────────────────────────────
+
+    /// The environment is a gasless call of the target with the record's input by the VM signer, on
+    /// the chain the executor names.
+    #[test]
+    fn tx_env_calls_the_registry_from_the_vm_signer() {
+        let tx_hash = B256::repeat_byte(0xcd);
+        let env = base_builder()
+            .process_task_indexes(CYCLE_INDEX, vec![1, 2])
+            .build()
+            .unwrap()
+            .tx_env(CHAIN_ID, tx_hash);
+
+        let expected = TxEnv {
+            tx_type: TransactionType::Eip2930 as u8,
+            caller: VM_SIGNER,
+            gas_limit: GAS_LIMIT,
+            gas_price: 0,
+            kind: TxKind::Call(REGISTRY_ADDR),
+            value: U256::ZERO,
+            data: get_process_tasks_payload(CYCLE_INDEX, vec![1, 2]),
+            nonce: NONCE,
+            chain_id: Some(CHAIN_ID),
+            gas_priority_fee: None,
+            tx_hash,
+            ..Default::default()
+        };
+        assert_eq!(env, expected);
     }
 
     // ── Transaction trait impl ────────────────────────────────────────────────
@@ -702,7 +733,7 @@ mod tests {
             .build()
             .unwrap();
 
-        assert_eq!(record.chain_id(), Some(CHAIN_ID));
+        assert_eq!(record.chain_id(), None);
         assert_eq!(record.nonce(), NONCE);
         assert_eq!(record.gas_limit(), GAS_LIMIT);
         assert_eq!(record.gas_price(), Some(0));
