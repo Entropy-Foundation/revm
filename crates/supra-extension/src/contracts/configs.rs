@@ -277,7 +277,7 @@ pub struct GenesisTransactionGeneratorConfig {
     /// Flag indicating whether full set of genesis transaction should be generated or only mandatory once.
     pub full_set: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    /// Automation configuration parameters (optional, uses defaults if None).
+    /// Automation configuration parameters. If `None`, the automation registry is not deployed.
     pub automation_config: Option<AutomationRegistryConfig>,
 }
 
