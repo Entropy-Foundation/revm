@@ -457,8 +457,10 @@ a capacity above the `maxCapacity` in force after the next boundary, with
 `LibCommon.CapacityAboveRecordGasLimit`. Raising `maxCapacity` is the owner's declaration
 that this benchmark was re-run at the new size (`CYCLE_GAS_BENCH_*`) and that
 `RECORD_FINALIZATION_GAS_PER_TASK` covers the premium it measured; if it does not, raising
-the capacity needs an upgrade. To raise the capacity above the current `maxCapacity`,
-buffer the parameters first and then the config: both apply at the same boundary.
+the capacity needs an upgrade. It is also the declaration that the checks in
+smr-moonshot's `docs/operations/automation-registry-parameter-sizing.md` were conducted at
+the new size. To raise the capacity above the current `maxCapacity`, buffer the parameters
+first and then the config: both apply at the same boundary.
 `DiamondInit` sets `maxCapacity` to 400, or to the genesis capacity if that is larger,
 which declares the same; genesis uses `MAX_SUPPORTED_AUTOMATION_TASKS`, 200.
 
@@ -479,7 +481,9 @@ registry handles that as follows:
 - When it finalizes, every remaining task is within the caps in force, and the bound
   becomes theirs.
 - When higher caps apply, the bound rises at once, in `monitorCycleEnd`, before the
-  transition's records are sized; nothing is dropped.
+  transition's records are sized; nothing is dropped. Raising the caps therefore requires
+  the same checks as raising `maxCapacity`, conducted at the larger bound, as smr-moonshot's
+  `docs/operations/automation-registry-parameter-sizing.md` describes.
 - With no task registered, the bound is the new caps' at once.
 
 ### Derived sizes at the defaults
@@ -545,7 +549,9 @@ The record size the node built the transition's records with therefore holds unt
 finalizes, including for a node that restarts mid-transition and re-reads the view.
 
 **Common sequences.**
-- *Raise the capacity above `maxCapacity`:* re-run this benchmark at the new size. If
+- *Raise the capacity above `maxCapacity`:* re-run this benchmark at the new size, and
+  conduct the checks in smr-moonshot's
+  `docs/operations/automation-registry-parameter-sizing.md` there. If
   `RECORD_FINALIZATION_GAS_PER_TASK` covers the measured premium, call
   `updateRecordSizingParameters` with the higher `maxCapacity`, then `updateConfigBuffer`
   with the capacity; both apply at the same boundary. The reverse order reverts with
@@ -554,7 +560,9 @@ finalizes, including for a node that restarts mid-transition and re-reads the vi
 - *Lower the capacity and `maxCapacity` together:* buffer the config first, then the
   parameters; `maxCapacity` may be below the active capacity because it is checked against
   the buffered one.
-- *Raise the data-length caps:* `updateDataLengthCaps`; it reverts with
+- *Raise the data-length caps:* conduct the checks in smr-moonshot's
+  `docs/operations/automation-registry-parameter-sizing.md` at the larger stored-words bound
+  first, as for a higher `maxCapacity`. Then `updateDataLengthCaps`; it reverts with
   `RecordBudgetTooSmall` if a cap-size task would not fit one record at the current cap.
   Buffering a lower capacity or a higher percentage first, for the same boundary, can make
   room, since the check reads the buffered values.

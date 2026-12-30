@@ -52,7 +52,9 @@ library LibCommon {
     /// `Config.congestionThresholdPercentage` and `RecordSizingParameters.taskSupportPercentage`.
     uint8 internal constant HUNDRED_PERCENT = 100;
     /// Registry capacity the gas figures above are measured at, and the default
-    /// `RecordSizingParameters.maxCapacity`.
+    /// `RecordSizingParameters.maxCapacity`. A `maxCapacity` above it declares both that the gas
+    /// benchmark was re-run at the higher capacity and that the checks in smr-moonshot's
+    /// `docs/operations/automation-registry-parameter-sizing.md` were conducted there.
     uint32 internal constant RECORD_GAS_BENCHMARK_CAPACITY = 400;
 
     struct CycleDetails {

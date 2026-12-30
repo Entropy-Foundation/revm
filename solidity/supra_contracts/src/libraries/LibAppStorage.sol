@@ -59,7 +59,9 @@ struct RecordSizingParameters {
     /// Largest registry capacity (`taskCapacity + sysTaskCapacity`) the gas figures were
     /// measured for. The finalization cost per task grows with the capacity, so
     /// `updateConfigBuffer` refuses a capacity above it; raising it is an owner declaration that
-    /// the benchmark was re-run at that size and the figures still cover it.
+    /// the benchmark was re-run at that size and the figures still cover it. It also declares
+    /// that the checks in smr-moonshot's
+    /// `docs/operations/automation-registry-parameter-sizing.md` were conducted at that size.
     uint32 maxCapacity;
 }
 
