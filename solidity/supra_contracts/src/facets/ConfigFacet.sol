@@ -251,6 +251,12 @@ contract ConfigFacet is IConfigFacet, IFacetSelectors {
     ///      once the buffers apply, a record at the current per-transaction cap could not carry a
     ///      single task with the record sizing parameters and capacity then in force (see
     ///      `updateRecordSizingParameters`).
+    ///      Raising the caps raises the stored-words bound, and with it the cost of the node's read
+    ///      of every active task after each new cycle or epoch, which grows with the capacity
+    ///      times that bound (see `updateRecordSizingParameters`). Like raising `maxCapacity`,
+    ///      raising the caps is therefore the owner's declaration that the node's read was
+    ///      measured at the larger bound, as smr-moonshot's
+    ///      `docs/operations/automation-registry-parameter-sizing.md` describes.
     /// @param _maxPayloadLength Max length in bytes of a task's payloadTx; a multiple of 32
     /// (LibCommon.validateDataLengthCaps).
     /// @param _maxPredicateLength Max length in bytes of a task's predicate; a multiple of 32.
@@ -299,8 +305,15 @@ contract ConfigFacet is IConfigFacet, IFacetSelectors {
     ///      `LibCommon.largestStoredWords`), since the buffers apply together.
     ///      Raising `maxCapacity` declares that `test/CycleTransitionGas.t.sol` was re-run at that
     ///      capacity and that `LibCommon.RECORD_FINALIZATION_GAS_PER_TASK` covers the finalization
-    ///      premium it measures. To raise the capacity above the current `maxCapacity`, buffer the
-    ///      parameters first and then the config: both apply at the same boundary.
+    ///      premium it measures. It also declares that the node's read of the registry was
+    ///      measured at that capacity, as smr-moonshot's
+    ///      `docs/operations/automation-registry-parameter-sizing.md` describes: after every new
+    ///      cycle or epoch, the node reads every active task's details through
+    ///      `RegistryViewFacet.getTaskDetails` in the block build that follows, synchronously
+    ///      on every validator, so that read adds to the block's time across the network and
+    ///      grows with the capacity times the stored-words bound. To raise the capacity above
+    ///      the current `maxCapacity`, buffer the parameters first and then the config: both
+    ///      apply at the same boundary.
     /// @param _parameters The new record sizing parameters.
     function updateRecordSizingParameters(RecordSizingParameters calldata _parameters) external {
         LibDiamond.enforceIsContractOwner();

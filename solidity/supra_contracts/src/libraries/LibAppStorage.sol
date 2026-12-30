@@ -59,7 +59,12 @@ struct RecordSizingParameters {
     /// Largest registry capacity (`taskCapacity + sysTaskCapacity`) the gas figures were
     /// measured for. The finalization cost per task grows with the capacity, so
     /// `updateConfigBuffer` refuses a capacity above it; raising it is an owner declaration that
-    /// the benchmark was re-run at that size and the figures still cover it.
+    /// the benchmark was re-run at that size and the figures still cover it. It also declares
+    /// that the node's read of the registry was measured at that size: after every new cycle or
+    /// epoch, the node reads every active task's details (`RegistryViewFacet.getTaskDetails`)
+    /// in the block build that follows, synchronously on every validator, at a cost that grows
+    /// with the capacity times the stored-words bound (smr-moonshot's
+    /// `docs/operations/automation-registry-parameter-sizing.md`).
     uint32 maxCapacity;
 }
 
