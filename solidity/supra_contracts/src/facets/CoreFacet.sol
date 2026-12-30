@@ -152,8 +152,9 @@ contract CoreFacet is ICoreFacet, IFacetSelectors {
     ///      CONFIG_UPDATE removes the task only if the EVM gas config served by
     ///      {LibEvmGasConfig} for this block does not admit it, and is skipped otherwise
     ///      (ADMITTED_BY_GAS_CONFIG), so the record stays correct if the figures change again
-    ///      between the node scheduling it and its execution. It refunds the whole remaining current-cycle fee and the whole deposit,
-    ///      nothing for a GST, and emits TaskRemovedByConfigUpdate (#4087).
+    ///      between the node scheduling it and its execution. It refunds the whole remaining
+    ///      current-cycle fee and the whole deposit, nothing for a GST, and emits
+    ///      TaskRemovedByConfigUpdate (#4087).
     ///
     ///      The refund does not decide the removal, for either reason: a step of it that cannot
     ///      be made (unlocking the deposit or the cycle fee, or paying the owner from the
