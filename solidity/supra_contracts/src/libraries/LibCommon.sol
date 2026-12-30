@@ -53,9 +53,8 @@ library LibCommon {
     uint8 internal constant HUNDRED_PERCENT = 100;
     /// Registry capacity the gas figures above are measured at, and the default
     /// `RecordSizingParameters.maxCapacity`. A `maxCapacity` above it declares both that the gas
-    /// benchmark was re-run at the higher capacity and that the node's read of every active task
-    /// after a new cycle or epoch was measured there (smr-moonshot's
-    /// `docs/operations/automation-registry-parameter-sizing.md`).
+    /// benchmark was re-run at the higher capacity and that the checks in smr-moonshot's
+    /// `docs/operations/automation-registry-parameter-sizing.md` were conducted there.
     uint32 internal constant RECORD_GAS_BENCHMARK_CAPACITY = 400;
 
     struct CycleDetails {

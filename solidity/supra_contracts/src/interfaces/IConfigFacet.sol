@@ -122,10 +122,9 @@ interface IConfigFacet {
         uint16 _sysTaskCapacity
     ) external;
     /// @notice Buffers new task-registration input size caps for the next cycle boundary.
-    /// @dev Raising the caps raises the stored-words bound and with it the node's read of every
-    ///      active task after each new cycle or epoch, so it is the owner's declaration that the
-    ///      read was measured at the larger bound (`ConfigFacet.updateDataLengthCaps`;
-    ///      smr-moonshot's `docs/operations/automation-registry-parameter-sizing.md`).
+    /// @dev Raising the caps raises the stored-words bound, so it is the owner's declaration that
+    ///      the checks in smr-moonshot's `docs/operations/automation-registry-parameter-sizing.md`
+    ///      were conducted at the larger bound (`ConfigFacet.updateDataLengthCaps`).
     function updateDataLengthCaps(
         uint16 _maxPayloadLength,
         uint16 _maxPredicateLength,
@@ -134,8 +133,8 @@ interface IConfigFacet {
     ) external;
     /// @notice Buffers new record sizing parameters for the next cycle boundary.
     /// @dev Raising `maxCapacity` declares that the gas benchmark was re-run at the new capacity
-    ///      and that the node's read of every active task after each new cycle or epoch was
-    ///      measured there (`ConfigFacet.updateRecordSizingParameters`; smr-moonshot's
-    ///      `docs/operations/automation-registry-parameter-sizing.md`).
+    ///      and that the checks in smr-moonshot's
+    ///      `docs/operations/automation-registry-parameter-sizing.md` were conducted there
+    ///      (`ConfigFacet.updateRecordSizingParameters`).
     function updateRecordSizingParameters(RecordSizingParameters calldata _parameters) external;
 }
