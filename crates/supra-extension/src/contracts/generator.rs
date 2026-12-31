@@ -676,11 +676,11 @@ mod tests {
             ),
             (
                 "ConfigFacet",
-                b256!("1808f56769887c1ae0e0bc0112b1c6e87c97e962c4536f322b2dfc6c6f399bc0"),
+                b256!("15520866f5d5b1df28e9d7c9db63d8b38c1bacf887b1120906dc1b42996523da"),
             ),
             (
                 "CoreFacet",
-                b256!("66f1bc0e0cd57fa1776b4f00b62ca1f40c9907eecc18a8a10248c8fadbdef621"),
+                b256!("6de08c65b239d716077c1c2f4c0fcae854a0d801a00bf900df2d6bc179ec36dd"),
             ),
             (
                 "CoreViewFacet",
@@ -720,7 +720,7 @@ mod tests {
             ),
             (
                 "RegistryFacet",
-                b256!("95c8930a7c519da58807aaa7fb9c0ccb6d3996bf156a977844b0863ec3bb5823"),
+                b256!("e0b2c5f2925ecfe03aa1a3cf1a87ffe4da74c2fe13b6355acfc72a70e80c5e00"),
             ),
             (
                 "RegistryViewFacet",

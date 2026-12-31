@@ -52,7 +52,9 @@ library LibCommon {
     /// `Config.congestionThresholdPercentage` and `RecordSizingParameters.taskSupportPercentage`.
     uint8 internal constant HUNDRED_PERCENT = 100;
     /// Registry capacity the gas figures above are measured at, and the default
-    /// `RecordSizingParameters.maxCapacity`.
+    /// `RecordSizingParameters.maxCapacity`. A `maxCapacity` above it declares both that the gas
+    /// benchmark was re-run at the higher capacity and that the checks in smr-moonshot's
+    /// `docs/operations/automation-registry-parameter-sizing.md` were conducted there.
     uint32 internal constant RECORD_GAS_BENCHMARK_CAPACITY = 400;
 
     struct CycleDetails {
@@ -103,6 +105,32 @@ library LibCommon {
     enum TaskRemovalReason {
         ERROR,
         CONFIG_UPDATE
+    }
+
+    /// @notice Why `removeRegisteredTask` returned without removing the task it names. The
+    /// registry state no longer calls for the VM signer's removal, and the task is left to the
+    /// path that owns it (Entropy-Foundation/smr-moonshot#5584).
+    /// @dev TASK_NOT_FOUND: the task does not exist (#4636). A guard: the node builds a removal
+    ///      record only for a task active in the state it builds from, and the record runs in the
+    ///      block it is built for, before that block's user transactions.
+    ///      CYCLE_NOT_STARTED: the cycle is not STARTED. In FINISHED or SUSPENDED the transition's
+    ///      processTasks records handle every task, including this one, and in READY no task is
+    ///      registered. A cycle suspended because automation was disabled is this case.
+    ///      STALE_CYCLE_INDEX: the cycle is STARTED and the record was derived in an earlier cycle;
+    ///      the task, if it still exists, went through a transition since. A record naming a
+    ///      later cycle than the registry's is not stale but invalid, and reverts.
+    ///      ADMITTED_BY_GAS_CONFIG: a CONFIG_UPDATE removal of a task that the EVM gas config
+    ///      served for this block admits. A guard: the node builds a CONFIG_UPDATE record under
+    ///      the gas config of the block it is built for.
+    ///      {CoreFacet.removeRegisteredTask} checks them in the order CYCLE_NOT_STARTED,
+    ///      STALE_CYCLE_INDEX, TASK_NOT_FOUND, ADMITTED_BY_GAS_CONFIG, and reports the first that
+    ///      applies. Values are appended only: indexers decode the ordinal from
+    ///      TaskRemovalSkipped's data.
+    enum TaskRemovalSkipReason {
+        TASK_NOT_FOUND,
+        CYCLE_NOT_STARTED,
+        STALE_CYCLE_INDEX,
+        ADMITTED_BY_GAS_CONFIG
     }
 
     /// @notice How much of a removed task's locked funds is paid back to its owner.
@@ -436,7 +464,18 @@ library LibCommon {
         AppStorage storage s = LibAppStorage.appStorage();
         return s.cycleState == LibCommon.CycleState.STARTED;
     }
-    
+
+    /// @notice Whether a cycle transition is pending: the cycle is FINISHED or SUSPENDED, whether
+    /// or not any of its processTasks batches has run yet.
+    /// @dev Both states are entered only with transition work set up (LibCore.onCycleEndInternal,
+    ///      LibCore.tryMoveToSuspendedState) and are left when the last processTasks batch
+    ///      finalizes it, for STARTED or READY. Not to be confused with
+    ///      LibCore.hasTransitionProcessedTasks, which tells whether a batch has already run.
+    function isCycleTransitionPending() internal view returns (bool) {
+        LibCommon.CycleState state = LibAppStorage.appStorage().cycleState;
+        return state == LibCommon.CycleState.FINISHED || state == LibCommon.CycleState.SUSPENDED;
+    }
+
     /// @notice Returns the cycle end time.
     function getCycleEndTime() internal view returns (uint64 cycleEndTime) {
         AppStorage storage s = LibAppStorage.appStorage();

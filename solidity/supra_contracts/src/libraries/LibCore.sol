@@ -684,9 +684,12 @@ library LibCore {
         return transitionState.expectedTasksToBeProcessed.length == transitionState.nextTaskIndexPosition;
     }
 
-    /// @notice Checks if the cycle transition is in progress.
-    /// @return Bool representing if the cycle transition is in progress.
-    function isTransitionInProgress() internal view returns (bool) {
+    /// @notice Whether the current transition has processed at least one task, i.e. a
+    /// processTasks batch of it has run.
+    /// @dev Not to be confused with LibCommon.isCycleTransitionPending, which tells whether the
+    ///      cycle is FINISHED or SUSPENDED at all.
+    /// @return Bool representing if a batch of the transition has run.
+    function hasTransitionProcessedTasks() internal view returns (bool) {
         return LibAppStorage.transitionState().nextTaskIndexPosition != 0;
     }
 
@@ -792,11 +795,11 @@ library LibCore {
         LibCommon.TaskRemovalReason _reason,
         string memory _details
     ) internal {
-        // A removal is a no-op for a task that no longer exists: one removed before this record
-        // runs, by its owner or by the registry owner (ConfigFacet.removeTasks, #4636), or by an
-        // earlier record. TaskRemovalSkipped records it.
+        // A guard: a removal is skipped for a task that does not exist (#4636), and
+        // TaskRemovalSkipped records it. The node builds a removal record only for a task active
+        // in the state it builds from, so its own records do not reach this case.
         if (!LibCommon.ifTaskExists(_taskId)) {
-            emit ICoreFacet.TaskRemovalSkipped(_taskId, _reason);
+            emit ICoreFacet.TaskRemovalSkipped(_taskId, _reason, LibCommon.TaskRemovalSkipReason.TASK_NOT_FOUND);
             return;
         }
 
@@ -815,17 +818,25 @@ library LibCore {
         uint64 txGasLimitCap;
         uint256 minGasPrice;
         if (isConfigUpdate) {
-            // A CONFIG_UPDATE removal is also a no-op for a task the current figures admit. The
-            // whole-refund policy therefore applies only to a task this block's EVM gas config
-            // actually excludes, whatever the node that scheduled the record observed.
+            // A guard: a CONFIG_UPDATE removal is also skipped for a task the current figures
+            // admit, so the whole-refund policy applies only to a task this block's EVM gas config
+            // actually excludes. The node builds the record under that config, so its own records
+            // do not reach this case.
             txGasLimitCap = LibEvmGasConfig.txGasLimitCap();
             minGasPrice = LibEvmGasConfig.minGasPrice();
         }
 
         TaskMetadataLW memory task = LibCommon.toLW(LibAppStorage.registryState().tasks[_taskId]);
-        if (isConfigUpdate && isAdmittedByGasConfig(task, txGasLimitCap, minGasPrice)) { return; }
+        if (isConfigUpdate && isAdmittedByGasConfig(task, txGasLimitCap, minGasPrice)) {
+            emit ICoreFacet.TaskRemovalSkipped(_taskId, _reason, LibCommon.TaskRemovalSkipReason.ADMITTED_BY_GAS_CONFIG);
+            return;
+        }
         bool isGst = task.taskType == LibCommon.TaskType.GST;
 
+        // The refund does not decide the removal (Entropy-Foundation/smr-moonshot#5584): an
+        // unlock that the locked totals do not cover is skipped with its error event rather than
+        // reverting, and so is a payment the registry's balance does not cover. Each amount below
+        // is what was actually paid, so TaskRemovedByConfigUpdate reports it.
         (uint128 cycleFeeRefund, uint128 depositRefund) = LibRegistry.removeTaskAndComputeRefund(
             _taskId,
             task.expiryTime,
@@ -836,11 +847,15 @@ library LibCore {
             isGst,
             refundPolicy,
             // The pricing is used only for a UST's refund; a GST pays no fee.
-            LibAccounting.currentRefundContext(true)
+            LibAccounting.currentRefundContext(true),
+            LibAccounting.UnlockFailure.EMIT_ERROR_EVENT
         );
 
+        // The cycle fee is paid before the deposit, each in its own transfer, so a balance that
+        // covers only one part pays the cycle fee.
         if (!isGst) {
-            LibAccounting.refund(task.owner, (cycleFeeRefund + depositRefund));
+            cycleFeeRefund = LibAccounting.safeRefundOrZero(_taskId, task.owner, cycleFeeRefund, LibAccounting.CYCLE_FEE);
+            depositRefund = LibAccounting.safeRefundOrZero(_taskId, task.owner, depositRefund, LibAccounting.DEPOSIT_CYCLE_FEE);
         }
 
         if (isConfigUpdate) {
@@ -1124,7 +1139,7 @@ library LibCore {
             updateCycleStateTo(LibCommon.CycleState.SUSPENDED);
         } else {
             if (s.cycleState != LibCommon.CycleState.FINISHED) { revert ICoreFacet.InvalidRegistryState(); }
-            if (isTransitionInProgress()) { revert ICoreFacet.InvalidRegistryState(); }
+            if (hasTransitionProcessedTasks()) { revert ICoreFacet.InvalidRegistryState(); }
             
             // Did not manage to charge cycle fee, so automationFeePerSec will be 0 along with remaining duration
             // So the tasks sent for refund, will get only deposit refunded.  

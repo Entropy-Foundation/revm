@@ -223,7 +223,7 @@ contract GovernanceRemovalTest is BaseDiamondTest {
         removeAsRegistryOwner(singleTask(0));
         uint256 registryBefore = wsupra.balanceOf(diamondAddr);
         vm.expectEmit(diamondAddr);
-        emit ICoreFacet.TaskRemovalSkipped(0, LibCommon.TaskRemovalReason.ERROR);
+        emit ICoreFacet.TaskRemovalSkipped(0, LibCommon.TaskRemovalReason.ERROR, LibCommon.TaskRemovalSkipReason.TASK_NOT_FOUND);
 
         vm.recordLogs();
         vm.prank(LibUtils.VM_SIGNER);

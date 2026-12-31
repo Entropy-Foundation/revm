@@ -485,7 +485,8 @@ library LibRegistry {
             _task.taskState,
             _isGst,
             LibCommon.RefundPolicy.PARTIAL,
-            _context
+            _context,
+            LibAccounting.UnlockFailure.REVERT
         );
 
         refund = cycleFeeRefund + depositRefund;
@@ -498,6 +499,8 @@ library LibRegistry {
     /// @param _policy The refund share the removal pays; see {LibCommon.RefundPolicy}.
     /// @param _context The current cycle's refund context ({LibAccounting.currentRefundContext}),
     /// built once by a caller removing several tasks.
+    /// @param _onUnlockFailure Whether an unlock the locked totals do not cover reverts or is
+    /// skipped with its error event; see {LibAccounting.UnlockFailure}.
     function removeTaskAndComputeRefund(
         uint64 _taskId,
         uint64 _expiryTime,
@@ -507,7 +510,8 @@ library LibRegistry {
         LibCommon.TaskState _taskState,
         bool _isGst,
         LibCommon.RefundPolicy _policy,
-        LibAccounting.RefundContext memory _context
+        LibAccounting.RefundContext memory _context,
+        LibAccounting.UnlockFailure _onUnlockFailure
     ) internal returns (uint128 cycleFeeRefund, uint128 depositRefund) {
         // Remove task from the registry and active tasks
         LibCommon.removeTask(_taskId, _owner, _isGst, _taskState != LibCommon.TaskState.PENDING);
@@ -529,7 +533,8 @@ library LibRegistry {
                 _maxGasAmount,
                 _depositFee,
                 _policy,
-                _context
+                _context,
+                _onUnlockFailure
             );
         }
     }

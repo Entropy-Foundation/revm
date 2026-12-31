@@ -117,10 +117,7 @@ contract ConfigFacet is IConfigFacet, IFacetSelectors {
     function withdrawFees(uint256 _amount, address _recipient) external {
         LibDiamond.enforceIsContractOwner();
         AppStorage storage s = LibAppStorage.appStorage();
-        // FINISHED and SUSPENDED are the two states in which a cycle transition is pending.
-        if (s.cycleState == LibCommon.CycleState.FINISHED || s.cycleState == LibCommon.CycleState.SUSPENDED) {
-            revert CycleTransitionInProgress();
-        }
+        if (LibCommon.isCycleTransitionPending()) { revert CycleTransitionInProgress(); }
 
         if (_amount == 0) { revert InvalidAmount(); }
         LibUtils.validateAddress(_recipient);
@@ -254,6 +251,10 @@ contract ConfigFacet is IConfigFacet, IFacetSelectors {
     ///      once the buffers apply, a record at the current per-transaction cap could not carry a
     ///      single task with the record sizing parameters and capacity then in force (see
     ///      `updateRecordSizingParameters`).
+    ///      Raising the caps raises the stored-words bound, so, like raising `maxCapacity`, it is
+    ///      the owner's declaration that the checks in smr-moonshot's
+    ///      `docs/operations/automation-registry-parameter-sizing.md` were conducted at the
+    ///      larger bound.
     /// @param _maxPayloadLength Max length in bytes of a task's payloadTx; a multiple of 32
     /// (LibCommon.validateDataLengthCaps).
     /// @param _maxPredicateLength Max length in bytes of a task's predicate; a multiple of 32.
@@ -302,7 +303,9 @@ contract ConfigFacet is IConfigFacet, IFacetSelectors {
     ///      `LibCommon.largestStoredWords`), since the buffers apply together.
     ///      Raising `maxCapacity` declares that `test/CycleTransitionGas.t.sol` was re-run at that
     ///      capacity and that `LibCommon.RECORD_FINALIZATION_GAS_PER_TASK` covers the finalization
-    ///      premium it measures. To raise the capacity above the current `maxCapacity`, buffer the
+    ///      premium it measures. It also declares that the checks in smr-moonshot's
+    ///      `docs/operations/automation-registry-parameter-sizing.md` were conducted at that
+    ///      capacity. To raise the capacity above the current `maxCapacity`, buffer the
     ///      parameters first and then the config: both apply at the same boundary.
     /// @param _parameters The new record sizing parameters.
     function updateRecordSizingParameters(RecordSizingParameters calldata _parameters) external {

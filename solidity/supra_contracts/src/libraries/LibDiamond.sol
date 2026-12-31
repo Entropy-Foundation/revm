@@ -135,7 +135,21 @@ library LibDiamond {
 
     event DiamondCut(IDiamondCut.FacetCut[] _diamondCut, address _init, bytes _calldata);
 
-    // Internal function version of diamondCut
+    /// @notice Internal function version of diamondCut: applies `_diamondCut`, runs `_init` with
+    ///         `_calldata` by delegatecall if `_init` is set, and emits DiamondCut.
+    /// @dev DiamondCut is emitted for every cut that succeeds, whatever it contains: one that adds,
+    ///      replaces or removes selectors, and one that names no facet and only runs an
+    ///      initialiser. The node depends on this. It keeps the automation task builders it read
+    ///      from the registry and clears them when a block contains a DiamondCut log emitted by
+    ///      the registry; a cut is the only way to change the registry's code, or a stored task
+    ///      other than through its own lifecycle (see RegistryState.tasks), after deployment.
+    ///      A cut that does not emit the event leaves a running node building from what it read
+    ///      before the cut while a restarted node reads after it. Do not add a cut path, or an
+    ///      early return, that skips the emit below (Entropy-Foundation/smr-moonshot#5584).
+    ///      Ordinary upgrades are made while the registry's cycle is READY or STARTED; a cut while
+    ///      a cycle transition is pending (FINISHED or SUSPENDED) is for repair only and must keep,
+    ///      or migrate in its initialiser, the layout and meaning of the transition state. See
+    ///      DiamondCutFacet.diamondCut.
     function diamondCut(
         IDiamondCut.FacetCut[] memory _diamondCut,
         address _init,

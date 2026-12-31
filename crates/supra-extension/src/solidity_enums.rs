@@ -159,6 +159,17 @@ mod tests {
             ("TaskState", &["PENDING", "ACTIVE", "CANCELLED"][..]),
             ("TaskType", &["UST", "GST"][..]),
             ("TaskRemovalReason", &["ERROR", "CONFIG_UPDATE"][..]),
+            // Ordinals 0 to 3 match the Move registry's skip reasons and are append-only:
+            // indexers decode them from TaskRemovalSkipped's log data.
+            (
+                "TaskRemovalSkipReason",
+                &[
+                    "TASK_NOT_FOUND",
+                    "CYCLE_NOT_STARTED",
+                    "STALE_CYCLE_INDEX",
+                    "ADMITTED_BY_GAS_CONFIG",
+                ][..],
+            ),
             ("RefundPolicy", &["PARTIAL", "FULL"][..]),
         ] {
             assert_eq!(lib_common_enum_variants(name), variants, "{name}");

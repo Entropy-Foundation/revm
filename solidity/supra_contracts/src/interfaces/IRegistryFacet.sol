@@ -72,9 +72,9 @@ interface IRegistryFacet {
         uint128 refund
     );
 
-    /// @notice Emitted during cycle transition when refunds to be paid is not possible due to insufficient contract balance.
-    /// Type of the refund can be related either to the deposit paid during registration (0), or to cycle fee caused by
-    /// the shortening of the cycle (1)
+    /// @notice Emitted when a refund cannot be paid because the registry's balance does not cover
+    /// it: at a cycle transition, or on the VM signer's removeRegisteredTask. The refund type is
+    /// the deposit paid at registration (0) or the cycle fee for the remaining cycle time (1).
     event ErrorInsufficientBalanceToRefund(
         uint64 indexed _taskIndex,
         address indexed _owner,
