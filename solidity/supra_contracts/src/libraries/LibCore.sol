@@ -795,9 +795,9 @@ library LibCore {
         LibCommon.TaskRemovalReason _reason,
         string memory _details
     ) internal {
-        // A removal is a no-op for a task that no longer exists: one removed before this record
-        // runs, by its owner or by the registry owner (ConfigFacet.removeTasks, #4636), or by an
-        // earlier record. TaskRemovalSkipped records it.
+        // A guard: a removal is skipped for a task that does not exist (#4636), and
+        // TaskRemovalSkipped records it. The node builds a removal record only for a task active
+        // in the state it builds from, so its own records do not reach this case.
         if (!LibCommon.ifTaskExists(_taskId)) {
             emit ICoreFacet.TaskRemovalSkipped(_taskId, _reason, LibCommon.TaskRemovalSkipReason.TASK_NOT_FOUND);
             return;
@@ -818,9 +818,10 @@ library LibCore {
         uint64 txGasLimitCap;
         uint256 minGasPrice;
         if (isConfigUpdate) {
-            // A CONFIG_UPDATE removal is also skipped for a task the current figures admit. The
-            // whole-refund policy therefore applies only to a task this block's EVM gas config
-            // actually excludes, whatever the node that scheduled the record observed.
+            // A guard: a CONFIG_UPDATE removal is also skipped for a task the current figures
+            // admit, so the whole-refund policy applies only to a task this block's EVM gas config
+            // actually excludes. The node builds the record under that config, so its own records
+            // do not reach this case.
             txGasLimitCap = LibEvmGasConfig.txGasLimitCap();
             minGasPrice = LibEvmGasConfig.minGasPrice();
         }

@@ -108,10 +108,11 @@ library LibCommon {
     }
 
     /// @notice Why `removeRegisteredTask` returned without removing the task it names. The
-    /// registry state the VM signer's record was derived from has moved on, and the task is
-    /// left to the path that now owns it (Entropy-Foundation/smr-moonshot#5584).
-    /// @dev TASK_NOT_FOUND: the task no longer exists; it was removed before the record ran, by
-    ///      its owner, by the registry owner or by an earlier record (#4636).
+    /// registry state no longer calls for the VM signer's removal, and the task is left to the
+    /// path that owns it (Entropy-Foundation/smr-moonshot#5584).
+    /// @dev TASK_NOT_FOUND: the task does not exist (#4636). A guard: the node builds a removal
+    ///      record only for a task active in the state it builds from, and the record runs in the
+    ///      block it is built for, before that block's user transactions.
     ///      CYCLE_NOT_STARTED: the cycle is not STARTED. In FINISHED or SUSPENDED the transition's
     ///      processTasks records handle every task, including this one, and in READY no task is
     ///      registered. A cycle suspended because automation was disabled is this case.
@@ -119,8 +120,8 @@ library LibCommon {
     ///      the task, if it still exists, went through a transition since. A record naming a
     ///      later cycle than the registry's is not stale but invalid, and reverts.
     ///      ADMITTED_BY_GAS_CONFIG: a CONFIG_UPDATE removal of a task that the EVM gas config
-    ///      served for this block admits; the figures changed again after the node scheduled the
-    ///      record.
+    ///      served for this block admits. A guard: the node builds a CONFIG_UPDATE record under
+    ///      the gas config of the block it is built for.
     ///      {CoreFacet.removeRegisteredTask} checks them in the order CYCLE_NOT_STARTED,
     ///      STALE_CYCLE_INDEX, TASK_NOT_FOUND, ADMITTED_BY_GAS_CONFIG, and reports the first that
     ///      applies. Values are appended only: indexers decode the ordinal from

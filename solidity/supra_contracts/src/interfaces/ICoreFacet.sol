@@ -106,10 +106,10 @@ interface ICoreFacet {
     );
 
     /// @notice Emitted when `removeRegisteredTask` returns without removing the task, because the
-    /// registry state the record was derived from has moved on: the cycle is not STARTED, it is
-    /// later than the record's, the task does not exist, or (CONFIG_UPDATE) this block's EVM gas
-    /// config admits the task (#4636, Entropy-Foundation/smr-moonshot#5584). See
-    /// {LibCommon.TaskRemovalSkipReason}.
+    /// registry state no longer calls for the removal: the cycle is not STARTED, it is later than
+    /// the record's, or, as guards the node's own records do not reach, the task does not exist
+    /// or (CONFIG_UPDATE) this block's EVM gas config admits the task (#4636,
+    /// Entropy-Foundation/smr-moonshot#5584). See {LibCommon.TaskRemovalSkipReason}.
     /// @dev taskIndex is topic 1; reason (the record's removal reason) and skipReason are in the
     /// log data.
     event TaskRemovalSkipped(

@@ -121,20 +121,22 @@ contract CoreFacet is ICoreFacet, IFacetSelectors {
     ///      admits an active task's transaction. Do not Remove this selector via diamondCut
     ///      post-genesis; Replace (to ship a fix) is fine.
     ///
-    ///      A record whose registry state has moved on returns without removing and emits
-    ///      TaskRemovalSkipped with a {LibCommon.TaskRemovalSkipReason}, for either reason. The
-    ///      checks run in this order and the first that applies is reported:
+    ///      A record whose registry state no longer calls for the removal returns without removing
+    ///      and emits TaskRemovalSkipped with a {LibCommon.TaskRemovalSkipReason}, for either
+    ///      reason. The checks run in this order and the first that applies is reported:
     ///      - CYCLE_NOT_STARTED: the cycle is not STARTED. A block's prologue can end the cycle
     ///        before the record runs, and disabling automation suspends a started cycle; the
     ///        transition's processTasks records then handle the task.
     ///      - STALE_CYCLE_INDEX: `_cycleIndex` is below the cycle's index: the record was derived
     ///        in an earlier cycle. A `_cycleIndex` above it names a cycle that has not started,
     ///        which no record can be derived in, and reverts with InvalidInputCycleIndex.
-    ///      - TASK_NOT_FOUND: the task no longer exists. It was removed before the record runs: by
-    ///        its owner or the registry owner in an earlier user transaction, or by an earlier
-    ///        record. A record runs before the user transactions of its block.
+    ///      - TASK_NOT_FOUND: the task does not exist. The node builds a removal record only for a
+    ///        task active in the state it builds from, and the record runs in the block it is
+    ///        built for, before that block's user transactions, so the node's own records do not
+    ///        reach this case: it is a guard.
     ///      - ADMITTED_BY_GAS_CONFIG: a CONFIG_UPDATE record for a task this block's EVM gas config
-    ///        admits.
+    ///        admits. The node builds a CONFIG_UPDATE record under the gas config of the block it
+    ///        is built for, so its own records do not reach this case either: it is a guard.
     ///      A skip succeeds, so the node does not treat it as a failed record
     ///      (Entropy-Foundation/smr-moonshot#5584).
     ///
@@ -151,8 +153,8 @@ contract CoreFacet is ICoreFacet, IFacetSelectors {
     ///
     ///      CONFIG_UPDATE removes the task only if the EVM gas config served by
     ///      {LibEvmGasConfig} for this block does not admit it, and is skipped otherwise
-    ///      (ADMITTED_BY_GAS_CONFIG), so the record stays correct if the figures change again
-    ///      between the node scheduling it and its execution. It refunds the whole remaining
+    ///      (ADMITTED_BY_GAS_CONFIG), so the whole refund is paid only for a task this block's
+    ///      gas config excludes, whatever the record names. It refunds the whole remaining
     ///      current-cycle fee and the whole deposit, nothing for a GST, and emits
     ///      TaskRemovedByConfigUpdate (#4087).
     ///

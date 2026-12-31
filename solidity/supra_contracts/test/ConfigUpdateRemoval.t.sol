@@ -194,8 +194,7 @@ contract ConfigUpdateRemovalTest is BaseDiamondTest {
     }
 
     /// @dev A task the current figures admit is left untouched and the record is skipped with
-    /// ADMITTED_BY_GAS_CONFIG, so a record scheduled under figures that changed again before it
-    /// executed has no effect other than the skip event.
+    /// ADMITTED_BY_GAS_CONFIG: the guard leaves no effect other than the skip event.
     function testATaskTheGasConfigAdmitsIsNotRemoved() public {
         registerUst(diamondAddr, 2450);
         registerUst(diamondAddr, 2450);
