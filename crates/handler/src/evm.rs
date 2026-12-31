@@ -40,7 +40,7 @@ pub trait EvmTr {
     type Frame: FrameTr;
 
     /// Returns a tuple of references to the context, the frame and the instructions.
-    #[allow(clippy::type_complexity)]
+    #[expect(clippy::type_complexity)]
     fn all(
         &self,
     ) -> (
@@ -51,7 +51,7 @@ pub trait EvmTr {
     );
 
     /// Returns a tuple of mutable references to the context, the frame and the instructions.
-    #[allow(clippy::type_complexity)]
+    #[expect(clippy::type_complexity)]
     fn all_mut(
         &mut self,
     ) -> (
@@ -185,7 +185,7 @@ where
         let precompiles = &mut self.precompiles;
         let res = Self::Frame::init_with_context(new_frame, ctx, precompiles, frame_input)?;
 
-        Ok(res.map_frame(|token| {
+        Ok(res.map_item(|token| {
             if is_first_init {
                 unsafe { self.frame_stack.end_init(token) };
             } else {
@@ -202,9 +202,11 @@ where
         let context = &mut self.ctx;
         let instructions = &mut self.instruction;
 
-        let action = frame
-            .interpreter
-            .run_plain(instructions.instruction_table(), context);
+        let action = frame.interpreter.run_plain(
+            instructions.instruction_table(),
+            instructions.gas_table(),
+            context,
+        );
 
         frame.process_next_action(context, action).inspect(|i| {
             if i.is_result() {

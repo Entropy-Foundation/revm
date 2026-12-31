@@ -1,0 +1,21 @@
+dapp_path = "../../solidity/supra_contracts/"
+
+contract_names = [
+    "MultiSignatureWallet",
+    "MultisigBeacon",
+    "BeaconProxy",
+    "WrappedSupra",
+    "BlockMeta",
+    "ERC1967Proxy",
+    "DiamondCutFacet",
+    "Diamond",
+    "DiamondLoupeFacet",
+    "OwnershipFacet",
+    "ConfigFacet",
+    "RegistryFacet",
+    "RegistryViewFacet",
+    "CoreFacet",
+    "CoreViewFacet",
+    "DiamondInit",
+]
+

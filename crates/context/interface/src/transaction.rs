@@ -15,8 +15,7 @@ pub use transaction_type::TransactionType;
 
 use crate::result::InvalidTransaction;
 use auto_impl::auto_impl;
-use core::cmp::min;
-use core::fmt::Debug;
+use core::{cmp::min, fmt::Debug};
 use primitives::{eip4844::GAS_PER_BLOB, Address, Bytes, TxKind, B256, U256};
 use std::boxed::Box;
 
@@ -70,6 +69,11 @@ pub trait Transaction {
     ///
     /// Note : Common field for all transactions.
     fn nonce(&self) -> u64;
+
+    /// Transaction hash (32 bytes).
+    ///
+    /// Note : Common field for all transactions.
+    fn tx_hash(&self) -> B256;
 
     /// Transaction kind. It can be Call or Create.
     ///
